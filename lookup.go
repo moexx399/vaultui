@@ -91,13 +91,24 @@ func findEntities(ctx context.Context, client *api.Client, queries []string) ([]
 	if list != nil {
 		ids = matchEntities(list.Data["key_info"], queries)
 	}
+	return readEntities(ctx, client, ids)
+}
 
+// readEntities reads the given entities with their aliases and group
+// memberships, sorted by name. A broad search can match many entities, so
+// the number of reads in flight is limited.
+func readEntities(ctx context.Context, client *api.Client, ids []string) ([]Entity, error) {
 	entities := make([]Entity, len(ids))
 	groups := newGroupCache()
 	errs := make([]error, len(ids))
+	slots := make(chan struct{}, 16)
 	var wg sync.WaitGroup
 	for i, id := range ids {
-		wg.Go(func() { entities[i], errs[i] = readEntity(ctx, client, id, groups) })
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			entities[i], errs[i] = readEntity(ctx, client, id, groups)
+		})
 	}
 	wg.Wait()
 	for _, err := range errs {

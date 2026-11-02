@@ -138,7 +138,7 @@ func TestEndToEnd(t *testing.T) {
 	}
 	auths, _ := admin.Sys().ListAuth()
 	entity := write("identity/entity", map[string]any{"name": "jane", "policies": []string{"self"}})
-	write("identity/entity-alias", map[string]any{"name": "WILSSEB", "canonical_id": entity, "mount_accessor": auths["userpass/"].Accessor})
+	write("identity/entity-alias", map[string]any{"name": "WILSSEB", "canonical_id": entity, "mount_accessor": auths["userpass/"].Accessor, "custom_metadata": map[string]any{"email": "jane@example.com"}})
 	if err := admin.Sys().PutPolicy("dev-read", `
 # comments and spacing do not change a rule
 path "secret/data/dev/*" {
@@ -183,6 +183,49 @@ path "secret/data/dev/*" {
 		if !strings.Contains(text, s) {
 			t.Errorf("report missing %q:\n%s", s, text)
 		}
+	}
+
+	// identity-search covers aliases on every mount: custom_metadata set on
+	// two userpass mounts, and metadata set by an approle login.
+	if err := admin.Sys().EnableAuthWithOptions("corp", &api.EnableAuthOptions{Type: "userpass"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Sys().EnableAuthWithOptions("approle", &api.EnableAuthOptions{Type: "approle"}); err != nil {
+		t.Fatal(err)
+	}
+	auths, _ = admin.Sys().ListAuth()
+	write("identity/entity-alias", map[string]any{"name": "jane-corp", "canonical_id": entity, "mount_accessor": auths["corp/"].Accessor, "custom_metadata": map[string]any{"employee_id": "42"}})
+	write("auth/approle/role/web", map[string]any{"token_policies": "default"})
+	roleID, err := admin.Logical().Read("auth/approle/role/web/role-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretID, err := admin.Logical().Write("auth/approle/role/web/secret-id", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("auth/approle/login", map[string]any{"role_id": roleID.Data["role_id"], "secret_id": secretID.Data["secret_id"]})
+
+	search := func(qs ...metadataQuery) []identityMatch {
+		t.Helper()
+		ms, err := searchIdentities(ctx, client, qs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ms
+	}
+	ms := search(metadataQuery{"email", "JANE@example.com"}, metadataQuery{"employee_id", "42"})
+	if len(ms) != 1 || ms[0].Entity.Name != "jane" || len(ms[0].Matches) != 2 || ms[0].Matches[0].MountPath != "auth/userpass/" || ms[0].Matches[1].MountPath != "auth/corp/" {
+		t.Fatalf("metadata across mounts: %+v", ms)
+	}
+	if len(ms[0].Entity.Groups) != 2 {
+		t.Fatalf("groups: %+v", ms[0].Entity.Groups)
+	}
+	if ms := search(metadataQuery{"role_name", "web"}); len(ms) != 1 || ms[0].Matches[0].MountPath != "auth/approle/" {
+		t.Fatalf("auth method metadata: %+v", ms)
+	}
+	if ms := search(metadataQuery{"email", "jane@example.com"}, metadataQuery{"employee_id", "7"}); len(ms) != 0 {
+		t.Fatalf("mismatch: %+v", ms)
 	}
 }
 

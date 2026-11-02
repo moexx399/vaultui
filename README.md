@@ -6,9 +6,10 @@ A terminal UI for HashiCorp Vault, built on the contexts you manage with
 | Function             | What it does |
 |----------------------|--------------|
 | `user-policies`      | Find a user's identities and groups, and browse the paths their group policies declare |
+| `identity-search`    | Find identities by the alias metadata keys in your config file, across all auth mounts |
 | `replication-status` | DR and performance replication topology, WAL lag, node health and TLS for every vaultctx context |
 
-Functions that act as you (user-policies) ask for a context and log in if
+Functions that act as you (user-policies, identity-search) ask for a context and log in if
 needed, reusing vaultctx's cached tokens. replication-status uses only
 unauthenticated endpoints, so it needs no login.
 
@@ -52,6 +53,27 @@ entity-attached policies, Sentinel and namespace controls are not included,
 and Vault's path priority, deny rules and templates still apply. HCL and JSON
 policies are parsed; any policy with other syntax is shown in full as
 "unconsolidated", and policies that cannot be read are flagged as incomplete.
+
+## identity-search
+
+Answers "whose identity has this metadata?". List the metadata keys to search
+in `vaultui/config.json` in your user configuration directory
+(`~/.config/vaultui/config.json` on Linux,
+`~/Library/Application Support/vaultui/config.json` on macOS):
+
+```json
+{"metadata_keys": ["email", "employee_id"]}
+```
+
+The function asks for a value for each key at runtime; leave any blank to
+skip it. It searches every entity alias on every mount accessor, in both
+`metadata` (set by the auth method at login) and `custom_metadata`. An
+identity must match all the values you enter, though different aliases may
+match different keys. Keys are exact and values are case-insensitive. Each
+result shows the identity, the alias and mount accessor behind each match, and
+its aliases and groups.
+
+Metadata on the entity itself is not searched, only on its aliases.
 
 ## replication-status
 
@@ -118,10 +140,11 @@ vaultctx separately).
 vaultui [--context NAME]                  open the menu
 vaultui [--context NAME] FUNCTION [flags] go straight to a function
 vaultui user-policies [--email EMAIL] [--username USER]
+vaultui identity-search
 vaultui replication-status [--page CONTEXT] [--watch 30s]
 ```
 
-For user-policies, picking a context reuses its cached vaultctx token, or
+For user-policies and identity-search, picking a context reuses its cached vaultctx token, or
 runs `vaultctx login` in the terminal when there is none; it never changes
 your active vaultctx context. `--context` skips the picker, and `--email` or
 `--username` searches straight away.
@@ -138,7 +161,8 @@ menu changes context; `ctrl+c` quits.
 
 The token needs `list` on `identity/entity/id` and `read` on
 `identity/entity/id/*`, `identity/group/id/*` and `sys/policies/acl/*` for
-user-policies.
+user-policies. identity-search needs `list` on `identity/entity-alias/id` and
+`read` on `identity/entity/id/*` and `identity/group/id/*`.
 
 ### tmux popup
 

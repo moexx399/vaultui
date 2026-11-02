@@ -55,7 +55,7 @@ type functionDef struct {
 	flags func(*flag.FlagSet) func(session) function
 }
 
-var functions = []functionDef{userPoliciesDef, replicationStatusDef}
+var functions = []functionDef{userPoliciesDef, identitySearchDef, replicationStatusDef}
 
 func findFunction(name string) (functionDef, bool) {
 	for _, f := range functions {

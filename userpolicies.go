@@ -50,21 +50,23 @@ type userPolicies struct {
 	autoSearch bool
 }
 
+// newInput is a form field; prompt is shown as given.
+func newInput(prompt, placeholder, value string) textinput.Model {
+	t := textinput.New()
+	t.Prompt = prompt
+	t.Placeholder = placeholder
+	t.SetValue(value)
+	t.Cursor.Style = headSt
+	t.Width = 50
+	return t
+}
+
 func newUserPolicies(s session, email, username string) function {
-	in := func(prompt, placeholder, value string) textinput.Model {
-		t := textinput.New()
-		t.Prompt = labelSt.Render(prompt)
-		t.Placeholder = placeholder
-		t.SetValue(value)
-		t.Cursor.Style = headSt
-		t.Width = 50
-		return t
-	}
 	u := &userPolicies{
 		session: s,
 		inputs: []textinput.Model{
-			in("Email", "jane.doe@example.com", email),
-			in("Username", "seven-letter username, e.g. WILSSEB", username),
+			newInput(labelSt.Render("Email"), "jane.doe@example.com", email),
+			newInput(labelSt.Render("Username"), "seven-letter username, e.g. WILSSEB", username),
 		},
 		spin:       spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(headSt)),
 		autoSearch: email != "" || username != "",
