@@ -20,7 +20,7 @@ import (
 var identitySearchDef = functionDef{
 	name:         "identity-search",
 	needsSession: true,
-	description:  "Find identities by the alias metadata keys in your config file, across all auth mounts",
+	description:  "Find identities by the metadata keys in your config file, on entities and aliases across all auth mounts",
 	flags: func(*flag.FlagSet) func(session) function {
 		return newIdentitySearch
 	},
@@ -29,7 +29,8 @@ var identitySearchDef = functionDef{
 // metadataQuery is a value to look for under one metadata key.
 type metadataQuery struct{ Key, Value string }
 
-// metadataMatch is an alias whose metadata satisfied a query.
+// metadataMatch is where a query was satisfied: on an alias, or on the entity
+// itself when Alias is empty.
 type metadataMatch struct {
 	Key, Value                 string
 	Alias, MountPath, Accessor string
@@ -41,76 +42,102 @@ type identityMatch struct {
 	Matches []metadataMatch
 }
 
-// searchIdentities finds the entities satisfying every query. The alias
-// listing carries each alias's metadata and mount, so one request covers
-// every mount accessor.
-func searchIdentities(ctx context.Context, client *api.Client, queries []metadataQuery) ([]identityMatch, error) {
-	list, err := client.Logical().ListWithContext(ctx, "identity/entity-alias/id")
+// searchIdentities finds the entities satisfying every query and reports how
+// many entities it searched. No listing carries entity metadata, and the alias
+// listing omits entities without aliases, so it reads every entity; each read
+// also carries the metadata of the entity's aliases on every mount accessor.
+func searchIdentities(ctx context.Context, client *api.Client, queries []metadataQuery) ([]identityMatch, int, error) {
+	list, err := client.Logical().ListWithContext(ctx, "identity/entity/id")
 	if err != nil {
-		return nil, fmt.Errorf("list entity aliases: %w", err)
+		return nil, 0, fmt.Errorf("list entities: %w", err)
 	}
 	if list == nil {
-		return nil, nil
+		return nil, 0, nil
 	}
-	byEntity := matchAliases(list.Data["key_info"], queries)
-	ids := make([]string, 0, len(byEntity))
-	for id := range byEntity {
-		ids = append(ids, id)
+	all := strs(list.Data["keys"])
+	found, errs := make([][]metadataMatch, len(all)), make([]error, len(all))
+	parallel(len(all), func(i int) {
+		s, err := client.Logical().ReadWithContext(ctx, "identity/entity/id/"+all[i])
+		switch {
+		case err != nil:
+			errs[i] = fmt.Errorf("read entity %s: %w", all[i], err)
+		case s != nil: // otherwise deleted since the listing
+			found[i] = matchEntity(s.Data, queries)
+		}
+	})
+	byEntity := map[string][]metadataMatch{}
+	var ids []string
+	for i, id := range all {
+		if errs[i] != nil {
+			return nil, 0, errs[i]
+		}
+		if found[i] != nil {
+			byEntity[id] = found[i]
+			ids = append(ids, id)
+		}
 	}
 	entities, err := readEntities(ctx, client, ids)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := make([]identityMatch, len(entities))
 	for i, e := range entities {
 		out[i] = identityMatch{e, byEntity[e.ID]}
 	}
-	return out, nil
+	return out, len(all), nil
 }
 
-// matchAliases filters the key_info of a detailed alias listing, returning
-// the matches of each entity that satisfies every query. Queries may be
-// satisfied by different aliases of the entity, so on different mounts. Both
-// metadata (set by the auth method) and custom_metadata count; keys match
-// exactly and values case-insensitively.
-func matchAliases(keyInfo any, queries []metadataQuery) map[string][]metadataMatch {
-	info, _ := keyInfo.(map[string]any)
-	byEntity := map[string][]metadataMatch{}
-	for _, v := range info {
-		a, _ := v.(map[string]any)
-		for _, q := range queries {
+// matchEntity returns where a read entity satisfies queries, or nil unless it
+// satisfies all of them. They may be satisfied by the entity's own metadata or
+// by different aliases, so on different mounts. An alias's metadata (set by
+// the auth method) and custom_metadata both count; keys and values match
+// case-insensitively.
+func matchEntity(data map[string]any, queries []metadataQuery) []metadataMatch {
+	aliases, _ := data["aliases"].([]any)
+	var out []metadataMatch
+	for _, q := range queries {
+		before := len(out)
+		if value, ok := metadataValue(data["metadata"], q); ok {
+			out = append(out, metadataMatch{Key: q.Key, Value: value})
+		}
+		for _, a := range aliases {
+			am, _ := a.(map[string]any)
 			for _, field := range []string{"metadata", "custom_metadata"} {
-				md, _ := a[field].(map[string]any)
-				if value := str(md[q.Key]); value != "" && strings.EqualFold(value, q.Value) {
-					id := str(a["canonical_id"])
-					byEntity[id] = append(byEntity[id], metadataMatch{q.Key, value, str(a["name"]), str(a["mount_path"]), str(a["mount_accessor"])})
+				if value, ok := metadataValue(am[field], q); ok {
+					out = append(out, metadataMatch{q.Key, value, str(am["name"]), str(am["mount_path"]), str(am["mount_accessor"])})
 					break
 				}
 			}
 		}
-	}
-	for id, ms := range byEntity {
-		for _, q := range queries {
-			if !slices.ContainsFunc(ms, func(m metadataMatch) bool { return m.Key == q.Key }) {
-				delete(byEntity, id)
-				break
-			}
+		if len(out) == before {
+			return nil
 		}
-		slices.SortFunc(ms, func(a, b metadataMatch) int {
-			return cmp.Or(cmp.Compare(a.Key, b.Key), cmp.Compare(a.MountPath, b.MountPath), cmp.Compare(a.Alias, b.Alias))
-		})
 	}
-	return byEntity
+	slices.SortFunc(out, func(a, b metadataMatch) int {
+		return cmp.Or(cmp.Compare(a.Key, b.Key), cmp.Compare(a.MountPath, b.MountPath), cmp.Compare(a.Alias, b.Alias))
+	})
+	return out
 }
 
-func renderIdentityMatches(matches []identityMatch, queries []metadataQuery) string {
+// metadataValue returns the value in metadata that satisfies q, as stored.
+func metadataValue(metadata any, q metadataQuery) (string, bool) {
+	md, _ := metadata.(map[string]any)
+	for k, v := range md {
+		if value := str(v); strings.EqualFold(k, q.Key) && strings.EqualFold(value, q.Value) {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+func renderIdentityMatches(matches []identityMatch, scanned int, queries []metadataQuery) string {
 	var terms []string
 	for _, q := range queries {
 		terms = append(terms, q.Key+"="+q.Value)
 	}
 	searched := strings.Join(terms, ", ")
 	if len(matches) == 0 {
-		return "No identities match " + searched + "."
+		return fmt.Sprintf("No identities match %s (searched %d %s).", searched, scanned, plural(scanned, "entity", "entities"))
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d %s match %s\n", len(matches), plural(len(matches), "identity", "identities"), searched)
@@ -118,7 +145,11 @@ func renderIdentityMatches(matches []identityMatch, queries []metadataQuery) str
 		e := m.Entity
 		b.WriteString("\n" + headSt.Render(e.Name) + " " + dimSt.Render(e.ID) + "\n")
 		for _, mm := range m.Matches {
-			fmt.Fprintf(&b, "  %s=%s  %s\n", mm.Key, mm.Value, dimSt.Render(fmt.Sprintf("alias %s on %s (%s)", mm.Alias, mm.MountPath, mm.Accessor)))
+			source := "entity metadata"
+			if mm.Alias != "" {
+				source = fmt.Sprintf("alias %s on %s (%s)", mm.Alias, mm.MountPath, mm.Accessor)
+			}
+			fmt.Fprintf(&b, "  %s=%s  %s\n", mm.Key, mm.Value, dimSt.Render(source))
 		}
 		var aliases []string
 		for _, a := range e.Aliases {
@@ -157,6 +188,7 @@ const (
 
 type identityMatchesMsg struct {
 	matches []identityMatch
+	scanned int
 	err     error
 }
 
@@ -172,6 +204,7 @@ type identitySearch struct {
 	results viewport.Model
 	queries []metadataQuery
 	matches []identityMatch
+	scanned int
 	err     error
 	size    tea.WindowSizeMsg
 }
@@ -224,15 +257,15 @@ func (u *identitySearch) search() tea.Cmd {
 	u.screen, u.queries, u.err = isSearching, queries, nil
 	client := u.session.Client
 	return tea.Batch(u.spin.Tick, func() tea.Msg {
-		matches, err := searchIdentities(context.Background(), client, queries)
-		return identityMatchesMsg{matches, err}
+		matches, scanned, err := searchIdentities(context.Background(), client, queries)
+		return identityMatchesMsg{matches, scanned, err}
 	})
 }
 
 // layoutResults fits the results to the window, below their help line.
 func (u *identitySearch) layoutResults() {
 	u.results.Width, u.results.Height = u.size.Width, max(1, u.size.Height-2)
-	u.results.SetContent(lipgloss.NewStyle().Width(u.size.Width).Render(renderIdentityMatches(u.matches, u.queries)))
+	u.results.SetContent(lipgloss.NewStyle().Width(u.size.Width).Render(renderIdentityMatches(u.matches, u.scanned, u.queries)))
 }
 
 func (u *identitySearch) Update(msg tea.Msg) (function, tea.Cmd) {
@@ -255,7 +288,7 @@ func (u *identitySearch) Update(msg tea.Msg) (function, tea.Cmd) {
 			u.screen, u.err = isForm, msg.err
 			return u, nil
 		}
-		u.screen, u.matches = isResults, msg.matches
+		u.screen, u.matches, u.scanned = isResults, msg.matches, msg.scanned
 		u.layoutResults()
 		u.results.GotoTop()
 		return u, nil
@@ -309,13 +342,13 @@ func (u *identitySearch) Update(msg tea.Msg) (function, tea.Cmd) {
 func (u *identitySearch) View() string {
 	switch u.screen {
 	case isSearching:
-		return u.spin.View() + " Searching identity aliases across all auth mounts..."
+		return u.spin.View() + " Searching every entity and its aliases..."
 	case isResults:
 		return dimSt.Render("↑/↓ scroll • esc new search • q quit") + "\n\n" + u.results.View()
 	}
 	var b strings.Builder
 	if len(u.inputs) > 0 {
-		b.WriteString(dimSt.Render("Find identities by alias metadata. Fill in any keys; an identity must match all of them.") + "\n\n")
+		b.WriteString(dimSt.Render("Find identities by entity or alias metadata. Fill in any keys; an identity must match all of them.") + "\n\n")
 		for _, in := range u.inputs {
 			b.WriteString(in.View() + "\n")
 		}

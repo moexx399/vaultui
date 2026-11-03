@@ -6,7 +6,7 @@ A terminal UI for HashiCorp Vault, built on the contexts you manage with
 | Function             | What it does |
 |----------------------|--------------|
 | `user-policies`      | Find a user's identities and groups, and browse the paths their group policies declare |
-| `identity-search`    | Find identities by the alias metadata keys in your config file, across all auth mounts |
+| `identity-search`    | Find identities by the metadata keys in your config file, on entities and aliases across all auth mounts |
 | `replication-status` | DR and performance replication topology, WAL lag, node health and TLS for every vaultctx context |
 
 Functions that act as you (user-policies, identity-search) ask for a context and log in if
@@ -66,14 +66,17 @@ in `vaultui/config.json` in your user configuration directory
 ```
 
 The function asks for a value for each key at runtime; leave any blank to
-skip it. It searches every entity alias on every mount accessor, in both
-`metadata` (set by the auth method at login) and `custom_metadata`. An
-identity must match all the values you enter, though different aliases may
-match different keys. Keys are exact and values are case-insensitive. Each
-result shows the identity, the alias and mount accessor behind each match, and
-its aliases and groups.
+skip it. It reads every entity and searches the entity's own `metadata` and,
+on each of its aliases on every mount accessor, `metadata` (set by the auth
+method at login) and `custom_metadata`. An identity must match all the values
+you enter, though each can match in a different place. Keys and values are
+case-insensitive. Each result shows the identity, where each match was found,
+and its aliases and groups.
 
-Metadata on the entity itself is not searched, only on its aliases.
+Searching reads every entity, so it takes longer with many entities. When
+nothing matches, the result says how many entities were searched: a low count
+points at the wrong context or namespace, or at the token's access. Only the
+context's current namespace is searched.
 
 ## replication-status
 
@@ -161,8 +164,8 @@ menu changes context; `ctrl+c` quits.
 
 The token needs `list` on `identity/entity/id` and `read` on
 `identity/entity/id/*`, `identity/group/id/*` and `sys/policies/acl/*` for
-user-policies. identity-search needs `list` on `identity/entity-alias/id` and
-`read` on `identity/entity/id/*` and `identity/group/id/*`.
+user-policies. identity-search needs the same on `identity/entity/id`,
+`identity/entity/id/*` and `identity/group/id/*`.
 
 ### tmux popup
 

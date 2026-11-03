@@ -208,9 +208,12 @@ path "secret/data/dev/*" {
 
 	search := func(qs ...metadataQuery) []identityMatch {
 		t.Helper()
-		ms, err := searchIdentities(ctx, client, qs)
+		ms, scanned, err := searchIdentities(ctx, client, qs)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if scanned < 2 {
+			t.Fatalf("searched %d entities", scanned)
 		}
 		return ms
 	}
@@ -223,6 +226,11 @@ path "secret/data/dev/*" {
 	}
 	if ms := search(metadataQuery{"role_name", "web"}); len(ms) != 1 || ms[0].Matches[0].MountPath != "auth/approle/" {
 		t.Fatalf("auth method metadata: %+v", ms)
+	}
+	// Metadata on the entity itself, including one without aliases.
+	write("identity/entity", map[string]any{"name": "svc", "metadata": map[string]any{"owner": "infra"}})
+	if ms := search(metadataQuery{"Owner", "INFRA"}); len(ms) != 1 || ms[0].Entity.Name != "svc" || ms[0].Matches[0].Alias != "" {
+		t.Fatalf("entity metadata: %+v", ms)
 	}
 	if ms := search(metadataQuery{"email", "jane@example.com"}, metadataQuery{"employee_id", "7"}); len(ms) != 0 {
 		t.Fatalf("mismatch: %+v", ms)

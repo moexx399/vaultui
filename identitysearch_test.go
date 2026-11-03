@@ -43,48 +43,41 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
-func TestMatchAliases(t *testing.T) {
-	alias := func(entity, name, mount string, metadata, custom map[string]any) map[string]any {
-		return map[string]any{"canonical_id": entity, "name": name, "mount_path": mount, "mount_accessor": "acc_" + mount, "metadata": metadata, "custom_metadata": custom}
+func TestMatchEntity(t *testing.T) {
+	alias := func(name, mount string, metadata, custom map[string]any) any {
+		return map[string]any{"name": name, "mount_path": mount, "mount_accessor": "acc_" + mount, "metadata": metadata, "custom_metadata": custom}
 	}
-	keyInfo := map[string]any{
-		"a1": alias("e1", "jane", "auth/oidc/", map[string]any{"email": "Jane@Example.com"}, nil),
-		"a2": alias("e1", "jdoe", "auth/ldap/", nil, map[string]any{"employee_id": "42"}),
-		"a3": alias("e2", "bob", "auth/oidc/", map[string]any{"email": "bob@example.com"}, map[string]any{"employee_id": "42"}),
-		"a4": alias("e3", "svc", "auth/approle/", nil, nil),
+	jane := map[string]any{
+		"metadata": map[string]any{"Team": "Infra"},
+		"aliases": []any{
+			alias("jane", "auth/oidc/", map[string]any{"email": "Jane@Example.com"}, nil),
+			alias("jdoe", "auth/ldap/", nil, map[string]any{"employee_id": "42"}),
+		},
 	}
-	entities := func(qs ...metadataQuery) []string {
-		var ids []string
-		for id := range matchAliases(keyInfo, qs) {
-			ids = append(ids, id)
-		}
-		slices.Sort(ids)
-		return ids
+	noAliases := map[string]any{"metadata": map[string]any{"email": "svc@example.com"}, "aliases": nil}
+
+	if got := matchEntity(noAliases, []metadataQuery{{"email", "svc@example.com"}}); !slices.Equal(got, []metadataMatch{{Key: "email", Value: "svc@example.com"}}) {
+		t.Errorf("entity metadata, no aliases: %+v", got)
+	}
+	if got := matchEntity(jane, []metadataQuery{{"EMAIL", "jane@example.com"}}); len(got) != 1 || got[0].Value != "Jane@Example.com" {
+		t.Errorf("keys and values should match case-insensitively: %+v", got)
+	}
+	if got := matchEntity(jane, []metadataQuery{{"email", "jane@example.com"}, {"employee_id", "7"}}); got != nil {
+		t.Errorf("every query must match: %+v", got)
+	}
+	if got := matchEntity(jane, []metadataQuery{{"team", "other"}}); got != nil {
+		t.Errorf("wrong value: %+v", got)
 	}
 
-	if got := entities(metadataQuery{"email", "jane@example.com"}); !slices.Equal(got, []string{"e1"}) {
-		t.Errorf("value should match case-insensitively: %v", got)
-	}
-	if got := entities(metadataQuery{"employee_id", "42"}); !slices.Equal(got, []string{"e1", "e2"}) {
-		t.Errorf("should search metadata and custom_metadata on every mount: %v", got)
-	}
-	if got := entities(metadataQuery{"email", "jane@example.com"}, metadataQuery{"employee_id", "42"}); !slices.Equal(got, []string{"e1"}) {
-		t.Errorf("queries may be satisfied by aliases on different mounts: %v", got)
-	}
-	if got := entities(metadataQuery{"email", "bob@example.com"}, metadataQuery{"employee_id", "7"}); len(got) != 0 {
-		t.Errorf("every query must match: %v", got)
-	}
-	if got := entities(metadataQuery{"EMAIL", "jane@example.com"}); len(got) != 0 {
-		t.Errorf("keys should match exactly: %v", got)
-	}
-
-	ms := matchAliases(keyInfo, []metadataQuery{{"employee_id", "42"}, {"email", "jane@example.com"}})["e1"]
+	// Queries may be satisfied by the entity and by aliases on different mounts.
+	got := matchEntity(jane, []metadataQuery{{"team", "infra"}, {"employee_id", "42"}, {"email", "jane@example.com"}})
 	want := []metadataMatch{
 		{"email", "Jane@Example.com", "jane", "auth/oidc/", "acc_auth/oidc/"},
 		{"employee_id", "42", "jdoe", "auth/ldap/", "acc_auth/ldap/"},
+		{Key: "team", Value: "Infra"},
 	}
-	if !slices.Equal(ms, want) {
-		t.Fatalf("matches %+v, want %+v", ms, want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("matches %+v, want %+v", got, want)
 	}
 }
 
@@ -143,9 +136,9 @@ func TestIdentitySearchForm(t *testing.T) {
 	f, _ = f.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	f, _ = f.Update(identityMatchesMsg{matches: []identityMatch{{
 		Entity:  Entity{ID: "e1", Name: "jane", Aliases: []Alias{{"jane", "auth/oidc/"}}},
-		Matches: []metadataMatch{{"email", "jane", "jane", "auth/oidc/", "acc"}},
+		Matches: []metadataMatch{{"email", "jane", "jane", "auth/oidc/", "acc"}, {Key: "email", Value: "jane"}},
 	}}})
-	for _, s := range []string{"1 identity match email=Jane", "alias jane on auth/oidc/ (acc)", "Aliases: jane [auth/oidc/]", "Groups: (none)"} {
+	for _, s := range []string{"1 identity match email=Jane", "alias jane on auth/oidc/ (acc)", "email=jane  entity metadata", "Aliases: jane [auth/oidc/]", "Groups: (none)"} {
 		if !strings.Contains(f.View(), s) {
 			t.Fatalf("results missing %q:\n%s", s, f.View())
 		}
@@ -154,8 +147,8 @@ func TestIdentitySearchForm(t *testing.T) {
 	if u.screen != isForm || u.inputs[0].Value() != "Jane" {
 		t.Fatalf("esc should return to the filled form: screen %d", u.screen)
 	}
-	f, _ = f.Update(identityMatchesMsg{})
-	if !strings.Contains(f.View(), "No identities match email=Jane.") {
+	f, _ = f.Update(identityMatchesMsg{scanned: 3})
+	if !strings.Contains(f.View(), "No identities match email=Jane (searched 3 entities).") {
 		t.Fatalf("no results:\n%s", f.View())
 	}
 }

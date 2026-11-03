@@ -94,23 +94,28 @@ func findEntities(ctx context.Context, client *api.Client, queries []string) ([]
 	return readEntities(ctx, client, ids)
 }
 
+// parallel runs f for each index below n, limiting the Vault reads in flight
+// when there are many entities to read.
+func parallel(n int, f func(i int)) {
+	slots := make(chan struct{}, 16)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			f(i)
+		})
+	}
+	wg.Wait()
+}
+
 // readEntities reads the given entities with their aliases and group
-// memberships, sorted by name. A broad search can match many entities, so
-// the number of reads in flight is limited.
+// memberships, sorted by name.
 func readEntities(ctx context.Context, client *api.Client, ids []string) ([]Entity, error) {
 	entities := make([]Entity, len(ids))
 	groups := newGroupCache()
 	errs := make([]error, len(ids))
-	slots := make(chan struct{}, 16)
-	var wg sync.WaitGroup
-	for i, id := range ids {
-		wg.Go(func() {
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			entities[i], errs[i] = readEntity(ctx, client, id, groups)
-		})
-	}
-	wg.Wait()
+	parallel(len(ids), func(i int) { entities[i], errs[i] = readEntity(ctx, client, ids[i], groups) })
 	for _, err := range errs {
 		if err != nil {
 			return nil, err
