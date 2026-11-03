@@ -6,7 +6,7 @@ A terminal UI for HashiCorp Vault, built on the contexts you manage with
 | Function             | What it does |
 |----------------------|--------------|
 | `user-policies`      | Find a user's identities and groups, and browse the paths their group policies declare |
-| `identity-search`    | Find identities by the metadata keys in your config file, on entities and aliases across all auth mounts |
+| `identity-search`    | Find identities by the name pattern and metadata keys in your config file, verifying each candidate's metadata |
 | `replication-status` | DR and performance replication topology, WAL lag, node health and TLS for every vaultctx context |
 
 Functions that act as you (user-policies, identity-search) ask for a context and log in if
@@ -56,27 +56,34 @@ policies are parsed; any policy with other syntax is shown in full as
 
 ## identity-search
 
-Answers "whose identity has this metadata?". List the metadata keys to search
-in `vaultui/config.json` in your user configuration directory
+Answers "which identity belongs to this component?". Set the form of the entity
+names in `vaultui/config.json` in your user configuration directory
 (`~/.config/vaultui/config.json` on Linux,
 `~/Library/Application Support/vaultui/config.json` on macOS):
 
 ```json
-{"metadata_keys": ["email", "employee_id"]}
+{
+  "name_pattern": "component-{backstage_system}-{backstage_component}",
+  "metadata_keys": ["owner"]
+}
 ```
 
-The function asks for a value for each key at runtime; leave any blank to
-skip it. It reads every entity and searches the entity's own `metadata` and,
-on each of its aliases on every mount accessor, `metadata` (set by the auth
-method at login) and `custom_metadata`. An identity must match all the values
-you enter, though each can match in a different place. Keys and values are
-case-insensitive. Each result shows the identity, where each match was found,
-and its aliases and groups.
+The function asks for a value for each `{key}` in the pattern and each of the
+optional `metadata_keys`; leave any blank to skip it. Then it:
 
-Searching reads every entity, so it takes longer with many entities. When
-nothing matches, the result says how many entities were searched: a low count
-points at the wrong context or namespace, or at the token's access. Only the
-context's current namespace is searched.
+1. **Lists entity names** with `GET /v1/identity/entity/name?list=true`.
+2. **Picks candidates** whose name starts with the pattern filled in with your
+   values, up to the first blank key. With `backstage_system=pay` alone that
+   prefix is `component-pay-`; with only `backstage_component=api` it is
+   `component-`, so every component is read.
+3. **Reads each candidate** with `GET /v1/identity/entity/name/NAME` and verifies
+   its metadata. Every value you entered must match, either in the entity's
+   `metadata` or in an alias's `metadata` or `custom_metadata` on any mount.
+
+Names and metadata are compared case-insensitively. The results show how many
+names were listed, read and rejected, and for each verified identity where each
+value matched, its metadata, its aliases with their mounts and accessors, its
+policies and its group IDs. Only the context's current namespace is searched.
 
 ## replication-status
 
@@ -164,8 +171,8 @@ menu changes context; `ctrl+c` quits.
 
 The token needs `list` on `identity/entity/id` and `read` on
 `identity/entity/id/*`, `identity/group/id/*` and `sys/policies/acl/*` for
-user-policies. identity-search needs the same on `identity/entity/id`,
-`identity/entity/id/*` and `identity/group/id/*`.
+user-policies. identity-search needs `list` on `identity/entity/name` and
+`read` on `identity/entity/name/*`.
 
 ### tmux popup
 

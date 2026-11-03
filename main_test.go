@@ -185,8 +185,9 @@ path "secret/data/dev/*" {
 		}
 	}
 
-	// identity-search covers aliases on every mount: custom_metadata set on
-	// two userpass mounts, and metadata set by an approle login.
+	// identity-search narrows by name, then verifies metadata on the entity and
+	// on aliases: custom_metadata on a userpass mount, and metadata set by an
+	// approle login.
 	if err := admin.Sys().EnableAuthWithOptions("corp", &api.EnableAuthOptions{Type: "userpass"}); err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +195,14 @@ path "secret/data/dev/*" {
 		t.Fatal(err)
 	}
 	auths, _ = admin.Sys().ListAuth()
-	write("identity/entity-alias", map[string]any{"name": "jane-corp", "canonical_id": entity, "mount_accessor": auths["corp/"].Accessor, "custom_metadata": map[string]any{"employee_id": "42"}})
+	backstage := func(system, component string) map[string]any {
+		return map[string]any{"backstage_system": system, "backstage_component": component}
+	}
+	write("identity/entity", map[string]any{"name": "component-pay-api", "metadata": backstage("pay", "api")})
+	write("identity/entity", map[string]any{"name": "component-pay-api-old", "metadata": backstage("pay", "old")})
+	write("identity/entity", map[string]any{"name": "other-pay-api", "metadata": backstage("pay", "api")})
+	web := write("identity/entity", map[string]any{"name": "component-pay-web", "metadata": map[string]any{"backstage_system": "pay"}})
+	write("identity/entity-alias", map[string]any{"name": "web", "canonical_id": web, "mount_accessor": auths["corp/"].Accessor, "custom_metadata": map[string]any{"backstage_component": "web"}})
 	write("auth/approle/role/web", map[string]any{"token_policies": "default"})
 	roleID, err := admin.Logical().Read("auth/approle/role/web/role-id")
 	if err != nil {
@@ -206,34 +214,47 @@ path "secret/data/dev/*" {
 	}
 	write("auth/approle/login", map[string]any{"role_id": roleID.Data["role_id"], "secret_id": secretID.Data["secret_id"]})
 
-	search := func(qs ...metadataQuery) []identityMatch {
+	pattern, err := parseNamePattern("component-{backstage_system}-{backstage_component}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	search := func(p []patternPart, qs ...metadataQuery) searchResult {
 		t.Helper()
-		ms, scanned, err := searchIdentities(ctx, client, qs)
+		r, err := searchIdentities(ctx, client, p, qs)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if scanned < 2 {
-			t.Fatalf("searched %d entities", scanned)
+		return r
+	}
+	names := func(r searchResult) []string {
+		var out []string
+		for _, m := range r.Matches {
+			out = append(out, str(m.Data["name"]))
 		}
-		return ms
+		return out
 	}
-	ms := search(metadataQuery{"email", "JANE@example.com"}, metadataQuery{"employee_id", "42"})
-	if len(ms) != 1 || ms[0].Entity.Name != "jane" || len(ms[0].Matches) != 2 || ms[0].Matches[0].MountPath != "auth/userpass/" || ms[0].Matches[1].MountPath != "auth/corp/" {
-		t.Fatalf("metadata across mounts: %+v", ms)
+	sys, comp := func(v string) metadataQuery { return metadataQuery{"backstage_system", v} }, func(v string) metadataQuery { return metadataQuery{"backstage_component", v} }
+
+	// jane, the approle entity and the four above.
+	r2 := search(pattern, sys("PAY"), comp("api"))
+	if r2.Prefix != "component-PAY-api" || r2.Listed != 6 || !slices.Equal(names(r2), []string{"component-pay-api"}) || !slices.Equal(r2.Rejected, []string{"component-pay-api-old"}) {
+		t.Fatalf("exact component: %+v", r2)
 	}
-	if len(ms[0].Entity.Groups) != 2 {
-		t.Fatalf("groups: %+v", ms[0].Entity.Groups)
+	if text := renderSearchResult(r2, []metadataQuery{sys("PAY"), comp("api")}); !strings.Contains(text, "Rejected: component-pay-api-old") {
+		t.Fatalf("display:\n%s", text)
 	}
-	if ms := search(metadataQuery{"role_name", "web"}); len(ms) != 1 || ms[0].Matches[0].MountPath != "auth/approle/" {
-		t.Fatalf("auth method metadata: %+v", ms)
+	// A blank key ends the prefix; metadata still has to match what was entered.
+	if r := search(pattern, comp("web")); r.Prefix != "component-" || !slices.Equal(names(r), []string{"component-pay-web"}) || r.Matches[0].Matches[0].MountPath != "auth/corp/" || len(r.Rejected) != 2 {
+		t.Fatalf("alias metadata: %+v", r)
 	}
-	// Metadata on the entity itself, including one without aliases.
-	write("identity/entity", map[string]any{"name": "svc", "metadata": map[string]any{"owner": "infra"}})
-	if ms := search(metadataQuery{"Owner", "INFRA"}); len(ms) != 1 || ms[0].Entity.Name != "svc" || ms[0].Matches[0].Alias != "" {
-		t.Fatalf("entity metadata: %+v", ms)
+	if r := search(pattern, sys("pay")); !slices.Equal(names(r), []string{"component-pay-api", "component-pay-api-old", "component-pay-web"}) {
+		t.Fatalf("by system: %+v", r)
 	}
-	if ms := search(metadataQuery{"email", "jane@example.com"}, metadataQuery{"employee_id", "7"}); len(ms) != 0 {
-		t.Fatalf("mismatch: %+v", ms)
+	if r := search(pattern, sys("nope")); len(r.Matches) != 0 || r.Prefix != "component-nope-" || len(r.Rejected) != 0 {
+		t.Fatalf("no candidates: %+v", r)
+	}
+	if r := search([]patternPart{{Literal: "entity_"}}, metadataQuery{"role_name", "web"}); len(r.Matches) != 1 || r.Matches[0].Matches[0].MountPath != "auth/approle/" {
+		t.Fatalf("auth method metadata: %+v", r)
 	}
 }
 

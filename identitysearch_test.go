@@ -21,24 +21,53 @@ func TestLoadConfig(t *testing.T) {
 	if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), "no config at "+path) {
 		t.Fatalf("missing file: %v", err)
 	}
-	write(`{"metadata_keys": [" email ", "employee_id", "email"]}`)
+	write(`{"name_pattern": "component-{system}-{name}", "metadata_keys": [" email ", "name", "email"]}`)
 	c, err := loadConfig(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(c.MetadataKeys, []string{"email", "employee_id"}) {
+	if !slices.Equal(c.MetadataKeys, []string{"system", "name", "email"}) {
 		t.Fatalf("keys: %v", c.MetadataKeys)
 	}
+	if want := []patternPart{{Literal: "component-"}, {Key: "system"}, {Literal: "-"}, {Key: "name"}}; !slices.Equal(c.pattern, want) {
+		t.Fatalf("pattern: %+v", c.pattern)
+	}
 	for name, content := range map[string]string{
-		"misspelled field": `{"metadata_key": ["email"]}`,
-		"no keys":          `{"metadata_keys": []}`,
-		"blank key":        `{"metadata_keys": ["email", " "]}`,
-		"invalid JSON":     `{"metadata_keys": `,
-		"trailing content": `{"metadata_keys": ["email"]} {}`,
+		"misspelled field": `{"name_pattern": "a-{b}", "metadata_key": ["email"]}`,
+		"no pattern":       `{"metadata_keys": ["email"]}`,
+		"no keys":          `{"name_pattern": "literal-"}`,
+		"blank key":        `{"name_pattern": "a-{b}", "metadata_keys": ["email", " "]}`,
+		"empty {}":         `{"name_pattern": "a-{}"}`,
+		"unclosed {":       `{"name_pattern": "a-{b"}`,
+		"nested {":         `{"name_pattern": "a-{{b}}"}`,
+		"stray }":          `{"name_pattern": "a-b}"}`,
+		"invalid JSON":     `{"name_pattern": `,
+		"trailing content": `{"name_pattern": "a-{b}"} {}`,
 	} {
 		write(content)
 		if _, err := loadConfig(path); err == nil {
 			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+func TestNamePrefix(t *testing.T) {
+	pattern, err := parseNamePattern("component-{system}-{name}-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		queries []metadataQuery
+		want    string
+	}{
+		{[]metadataQuery{{"system", "pay"}, {"name", "api"}}, "component-pay-api-x"},
+		{[]metadataQuery{{"name", "api"}, {"system", "pay"}}, "component-pay-api-x"},
+		{[]metadataQuery{{"system", "pay"}}, "component-pay-"},
+		{[]metadataQuery{{"name", "api"}}, "component-"}, // a blank key ends the prefix
+		{[]metadataQuery{{"other", "1"}}, "component-"},
+	} {
+		if got := namePrefix(pattern, c.queries); got != c.want {
+			t.Errorf("%+v: got %q, want %q", c.queries, got, c.want)
 		}
 	}
 }
@@ -102,7 +131,7 @@ func TestIdentitySearchForm(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(`{"metadata_keys": ["email", "employee_id", "team"]}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"name_pattern": "user-{email}", "metadata_keys": ["employee_id", "team"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f = newIdentitySearch(session{})
@@ -134,11 +163,24 @@ func TestIdentitySearchForm(t *testing.T) {
 	}
 
 	f, _ = f.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	f, _ = f.Update(identityMatchesMsg{matches: []identityMatch{{
-		Entity:  Entity{ID: "e1", Name: "jane", Aliases: []Alias{{"jane", "auth/oidc/"}}},
-		Matches: []metadataMatch{{"email", "jane", "jane", "auth/oidc/", "acc"}, {Key: "email", Value: "jane"}},
-	}}})
-	for _, s := range []string{"1 identity match email=Jane", "alias jane on auth/oidc/ (acc)", "email=jane  entity metadata", "Aliases: jane [auth/oidc/]", "Groups: (none)"} {
+	f, _ = f.Update(searchResultMsg{result: searchResult{
+		Prefix: "user-Jane", Listed: 5, Rejected: []string{"user-janet"},
+		Matches: []identityMatch{{
+			Data: map[string]any{
+				"name": "user-jane", "id": "e1", "disabled": true,
+				"metadata": map[string]any{"team": "infra", "email": "jane"},
+				"policies": []any{"dev"}, "group_ids": []any{"g1"},
+				"aliases": []any{map[string]any{"name": "jane", "mount_path": "auth/oidc/", "mount_accessor": "acc", "custom_metadata": map[string]any{"email": "jane"}}},
+			},
+			Matches: []metadataMatch{{"email", "jane", "jane", "auth/oidc/", "acc"}, {Key: "email", Value: "jane"}},
+		}},
+	}})
+	for _, s := range []string{
+		"1 verified identity for email=Jane", `5 names listed • 2 candidates starting with "user-Jane" • 1 rejected on metadata`,
+		"user-jane e1 disabled", "email=jane  alias jane on auth/oidc/ (acc)", "email=jane  entity metadata",
+		"Metadata: email=jane, team=infra", "jane on auth/oidc/ (acc)", "custom metadata: email=jane",
+		"Policies: dev", "Group IDs: g1", "Rejected: user-janet",
+	} {
 		if !strings.Contains(f.View(), s) {
 			t.Fatalf("results missing %q:\n%s", s, f.View())
 		}
@@ -147,8 +189,8 @@ func TestIdentitySearchForm(t *testing.T) {
 	if u.screen != isForm || u.inputs[0].Value() != "Jane" {
 		t.Fatalf("esc should return to the filled form: screen %d", u.screen)
 	}
-	f, _ = f.Update(identityMatchesMsg{scanned: 3})
-	if !strings.Contains(f.View(), "No identities match email=Jane (searched 3 entities).") {
+	f, _ = f.Update(searchResultMsg{result: searchResult{Prefix: "user-Jane", Listed: 3}})
+	if !strings.Contains(f.View(), "0 verified identities for email=Jane") || !strings.Contains(f.View(), "3 names listed • 0 candidates") {
 		t.Fatalf("no results:\n%s", f.View())
 	}
 }
