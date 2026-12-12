@@ -1,14 +1,91 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/hashicorp/vault/api"
 )
+
+// fakeEntities serves identity/entity/name for entities named
+// component-sys-0 .. component-sys-(n-1), each with system=sys metadata,
+// and counts the entity reads.
+func fakeEntities(t *testing.T, n int) (*api.Client, *atomic.Int64) {
+	t.Helper()
+	var reads atomic.Int64
+	names := make([]any, n)
+	for i := range n {
+		names[i] = fmt.Sprintf("component-sys-%d", i)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name, ok := strings.CutPrefix(r.URL.Path, "/v1/identity/entity/name")
+		switch {
+		case !ok:
+			http.NotFound(w, r)
+		case name == "" || name == "/": // the listing
+			json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"keys": names}})
+		default:
+			reads.Add(1)
+			json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"name": strings.TrimPrefix(name, "/"), "metadata": map[string]any{"system": "sys"},
+			}})
+		}
+	}))
+	t.Cleanup(srv.Close)
+	cfg := api.DefaultConfig()
+	cfg.Address = srv.URL
+	client, err := api.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetToken("test")
+	return client, &reads
+}
+
+func TestSearchAsksBeforeReadingManyCandidates(t *testing.T) {
+	pattern, err := parseNamePattern("component-{system}-{name}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	queries := []metadataQuery{{"name", "x"}} // blank system: prefix "component-"
+
+	client, reads := fakeEntities(t, confirmCandidates+1)
+	r, err := searchIdentities(ctx, client, pattern, queries, confirmCandidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Unread != confirmCandidates+1 || r.Prefix != "component-" || r.Listed != confirmCandidates+1 || reads.Load() != 0 {
+		t.Fatalf("over the limit: unread %d, prefix %q, listed %d, %d reads", r.Unread, r.Prefix, r.Listed, reads.Load())
+	}
+	// Confirmed (no limit), every candidate is read.
+	if r, err = searchIdentities(ctx, client, pattern, queries, 0); err != nil {
+		t.Fatal(err)
+	}
+	if r.Unread != 0 || reads.Load() != confirmCandidates+1 || len(r.Rejected) != confirmCandidates+1 {
+		t.Fatalf("confirmed: unread %d, %d reads, %d rejected", r.Unread, reads.Load(), len(r.Rejected))
+	}
+
+	// At the limit, the search reads without asking.
+	client, reads = fakeEntities(t, confirmCandidates)
+	r, err = searchIdentities(ctx, client, pattern, []metadataQuery{{"system", "sys"}}, confirmCandidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Unread != 0 || reads.Load() != confirmCandidates || len(r.Matches) != confirmCandidates {
+		t.Fatalf("at the limit: unread %d, %d reads, %d matches", r.Unread, reads.Load(), len(r.Matches))
+	}
+}
 
 func TestLoadConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
@@ -192,5 +269,20 @@ func TestIdentitySearchForm(t *testing.T) {
 	f, _ = f.Update(searchResultMsg{result: searchResult{Prefix: "user-Jane", Listed: 3}})
 	if !strings.Contains(f.View(), "0 verified identities for email=Jane") || !strings.Contains(f.View(), "3 names listed • 0 candidates") {
 		t.Fatalf("no results:\n%s", f.View())
+	}
+
+	// Too many candidates: ask, and esc goes back to the form or enter reads them all.
+	f, _ = f.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	f, _ = f.Update(searchResultMsg{result: searchResult{Prefix: "user-", Listed: 900, Unread: 812}})
+	if u.screen != isConfirm || !strings.Contains(f.View(), `812 of 900 entity names start with "user-"`) || !strings.Contains(f.View(), "enter read all 812") {
+		t.Fatalf("confirm: screen %d\n%s", u.screen, f.View())
+	}
+	f, _ = f.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if u.screen != isForm {
+		t.Fatalf("esc from confirm: screen %d", u.screen)
+	}
+	f, _ = f.Update(searchResultMsg{result: searchResult{Prefix: "user-", Listed: 900, Unread: 812}})
+	if _, cmd := f.Update(tea.KeyMsg{Type: tea.KeyEnter}); cmd == nil || u.screen != isSearching {
+		t.Fatalf("enter from confirm: screen %d", u.screen)
 	}
 }

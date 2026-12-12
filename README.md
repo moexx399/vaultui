@@ -75,7 +75,8 @@ optional `metadata_keys`; leave any blank to skip it. Then it:
 2. **Picks candidates** whose name starts with the pattern filled in with your
    values, up to the first blank key. With `backstage_system=pay` alone that
    prefix is `component-pay-`; with only `backstage_component=api` it is
-   `component-`, so every component is read.
+   `component-`, so every component is a candidate. With more than 100
+   candidates it shows how many and asks before reading them.
 3. **Reads each candidate** with `GET /v1/identity/entity/name/NAME` and verifies
    its metadata. Every value you entered must match, either in the entity's
    `metadata` or in an alias's `metadata` or `custom_metadata` on any mount.

@@ -1,0 +1,3 @@
+kind: Fixed
+body: identity-search asks before reading more than 100 candidate entities, e.g. when the first key of the name pattern is left blank (#8)
+time: 2026-12-12T17:54:56.742614088-06:00

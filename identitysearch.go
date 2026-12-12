@@ -48,7 +48,15 @@ type searchResult struct {
 	Listed   int
 	Rejected []string // candidates whose metadata did not verify
 	Matches  []identityMatch
+	// Unread is the number of candidates when there were more than the
+	// search's limit, so none were read.
+	Unread int
 }
+
+// confirmCandidates is how many candidates a search reads without asking:
+// each is one Vault request, and a blank leading key can make every entity
+// named like the pattern a candidate.
+const confirmCandidates = 100
 
 // namePrefix fills the pattern with the query values, up to the first key
 // without one. Names are only a filter: a value can run on into the next part
@@ -71,8 +79,9 @@ func namePrefix(pattern []patternPart, queries []metadataQuery) string {
 
 // searchIdentities lists the entity names, reads those starting with the
 // prefix the queries give the pattern, and keeps the ones whose metadata
-// satisfies every query.
-func searchIdentities(ctx context.Context, client *api.Client, pattern []patternPart, queries []metadataQuery) (searchResult, error) {
+// satisfies every query. When limit is positive and there are more
+// candidates than that, it reads none and reports their number in Unread.
+func searchIdentities(ctx context.Context, client *api.Client, pattern []patternPart, queries []metadataQuery, limit int) (searchResult, error) {
 	r := searchResult{Prefix: namePrefix(pattern, queries)}
 	list, err := client.Logical().ListWithContext(ctx, "identity/entity/name")
 	if err != nil {
@@ -86,6 +95,10 @@ func searchIdentities(ctx context.Context, client *api.Client, pattern []pattern
 	prefix := strings.ToLower(r.Prefix)
 	names = slices.DeleteFunc(names, func(n string) bool { return !strings.HasPrefix(strings.ToLower(n), prefix) })
 	slices.Sort(names)
+	if limit > 0 && len(names) > limit {
+		r.Unread = len(names)
+		return r, nil
+	}
 
 	read, errs := make([]map[string]any, len(names)), make([]error, len(names))
 	parallel(len(names), func(i int) {
@@ -232,6 +245,7 @@ type isScreen int
 const (
 	isForm isScreen = iota
 	isSearching
+	isConfirm // too many candidates to read without asking
 	isResults
 )
 
@@ -299,10 +313,17 @@ func (u *identitySearch) search() tea.Cmd {
 		u.err = errors.New("enter a value for at least one key")
 		return nil
 	}
-	u.screen, u.queries, u.err = isSearching, queries, nil
-	client, pattern := u.session.Client, u.cfg.pattern
+	u.queries = queries
+	return u.run(confirmCandidates)
+}
+
+// run searches for u.queries, reading at most limit candidates (any number
+// when limit is 0) without asking.
+func (u *identitySearch) run(limit int) tea.Cmd {
+	u.screen, u.err = isSearching, nil
+	client, pattern, queries := u.session.Client, u.cfg.pattern, u.queries
 	return tea.Batch(u.spin.Tick, func() tea.Msg {
-		result, err := searchIdentities(context.Background(), client, pattern, queries)
+		result, err := searchIdentities(context.Background(), client, pattern, queries, limit)
 		return searchResultMsg{result, err}
 	})
 }
@@ -333,7 +354,12 @@ func (u *identitySearch) Update(msg tea.Msg) (function, tea.Cmd) {
 			u.screen, u.err = isForm, msg.err
 			return u, nil
 		}
-		u.screen, u.result = isResults, msg.result
+		u.result = msg.result
+		if msg.result.Unread > 0 {
+			u.screen = isConfirm
+			return u, nil
+		}
+		u.screen = isResults
 		u.layoutResults()
 		u.results.GotoTop()
 		return u, nil
@@ -367,6 +393,17 @@ func (u *identitySearch) Update(msg tea.Msg) (function, tea.Cmd) {
 		var cmd tea.Cmd
 		u.inputs[u.focus], cmd = u.inputs[u.focus].Update(msg)
 		return u, cmd
+	case isConfirm:
+		if k, ok := msg.(tea.KeyMsg); ok {
+			switch k.String() {
+			case "enter":
+				return u, u.run(0)
+			case "esc":
+				u.screen = isForm
+				return u, textinput.Blink
+			}
+		}
+		return u, nil
 	case isResults:
 		if k, ok := msg.(tea.KeyMsg); ok {
 			switch k.String() {
@@ -388,6 +425,12 @@ func (u *identitySearch) View() string {
 	switch u.screen {
 	case isSearching:
 		return u.spin.View() + " Listing entity names and verifying candidates..."
+	case isConfirm:
+		r := u.result
+		return fmt.Sprintf("%d of %d entity names start with %q.\nReading each candidate is one Vault request.",
+			r.Unread, r.Listed, r.Prefix) + "\n\n" +
+			dimSt.Render(fmt.Sprintf("Fill in more keys from the start of %s to narrow the search.", u.cfg.NamePattern)) + "\n\n" +
+			dimSt.Render(fmt.Sprintf("enter read all %d • esc refine search • ctrl+c quit", r.Unread))
 	case isResults:
 		return dimSt.Render("↑/↓ scroll • esc new search • q quit") + "\n\n" + u.results.View()
 	}
