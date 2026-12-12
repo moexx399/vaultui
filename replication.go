@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -26,7 +27,7 @@ var replicationStatusDef = functionDef{
 		page := fs.String("page", "", "open the topology containing this vaultctx context")
 		return func(session) function {
 			return &replicationStatus{opts: opts, watch: *watch, page: *page, view: viewport.New(0, 0),
-				spin: spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(headSt))}
+				spin: spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(headSt)), id: statusInstances.Add(1)}
 		}
 	},
 }
@@ -40,13 +41,24 @@ var (
 	activeTab = tabSt.Bold(true).Reverse(true)
 )
 
+// statusInstances numbers replicationStatus instances so that a load or
+// refresh timer started by one that has since been closed is not taken up
+// by a later one.
+var statusInstances atomic.Int64
+
 type statusMsg struct {
+	id   int64
 	tops []topology
 	at   time.Time
 	err  error
 }
 
-type refreshMsg struct{}
+// refreshMsg is a --watch timer firing. Only the instance's latest timer
+// (gen) refreshes, so a manual refresh does not start a second polling loop.
+type refreshMsg struct {
+	id  int64
+	gen int
+}
 
 // replicationStatus pages through replication topologies, one per tab.
 type replicationStatus struct {
@@ -62,16 +74,18 @@ type replicationStatus struct {
 	tab     int
 	all     bool // every topology on one page
 	width   int
+	id      int64 // tags this instance's messages
+	gen     int   // the pending --watch timer's generation
 }
 
 func (r *replicationStatus) Init() tea.Cmd { return r.load() }
 
 func (r *replicationStatus) load() tea.Cmd {
 	r.loading = true
-	opts := r.opts
+	opts, id := r.opts, r.id
 	return tea.Batch(r.spin.Tick, func() tea.Msg {
 		tops, err := collectStatus(context.Background(), opts)
-		return statusMsg{tops, time.Now(), err}
+		return statusMsg{id, tops, time.Now(), err}
 	})
 }
 
@@ -90,11 +104,14 @@ func (r *replicationStatus) Update(msg tea.Msg) (function, tea.Cmd) {
 		r.spin, cmd = r.spin.Update(msg)
 		return r, cmd
 	case refreshMsg:
-		if r.loading {
+		if msg.id != r.id || msg.gen != r.gen || r.loading {
 			return r, nil
 		}
 		return r, r.load()
 	case statusMsg:
+		if msg.id != r.id {
+			return r, nil
+		}
 		r.loading, r.err, r.at = false, msg.err, msg.at
 		if msg.err == nil {
 			current := r.page
@@ -108,7 +125,9 @@ func (r *replicationStatus) Update(msg tea.Msg) (function, tea.Cmd) {
 			r.render()
 		}
 		if r.watch > 0 {
-			return r, tea.Tick(r.watch, func(time.Time) tea.Msg { return refreshMsg{} })
+			r.gen++ // supersedes any timer still pending
+			id, gen := r.id, r.gen
+			return r, tea.Tick(r.watch, func(time.Time) tea.Msg { return refreshMsg{id, gen} })
 		}
 		return r, nil
 	case tea.KeyMsg:
