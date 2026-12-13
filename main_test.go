@@ -220,7 +220,7 @@ path "secret/data/dev/*" {
 	}
 	search := func(p []patternPart, qs ...metadataQuery) searchResult {
 		t.Helper()
-		r, err := searchIdentities(ctx, client, p, qs)
+		r, err := searchIdentities(ctx, client, p, qs, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
