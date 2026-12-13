@@ -1,7 +1,34 @@
-# vaultui
+<div align="center">
+  <img src="assets/logo.svg" alt="vaultui logo" width="160">
 
-A terminal UI for HashiCorp Vault, built on the contexts you manage with
-[vaultctx](https://github.com/moexx399/vaultctx). It opens a menu of functions:
+  <h1>vaultui</h1>
+
+  <p><strong>A terminal UI for HashiCorp Vault admins.</strong><br>
+  See what a user can do, find the identity behind a component, and check
+  replication across every cluster, without leaving the terminal.</p>
+
+  <p>
+    <a href="https://github.com/moexx399/vaultui/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/moexx399/vaultui?sort=semver"></a>
+    <a href="https://github.com/moexx399/vaultui/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/moexx399/vaultui/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+    <a href="go.mod"><img alt="Go version" src="https://img.shields.io/github/go-mod/go-version/moexx399/vaultui"></a>
+    <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/github/license/moexx399/vaultui"></a>
+  </p>
+
+  <p>
+    <a href="#install">Install</a> •
+    <a href="#quick-start">Quick start</a> •
+    <a href="#functions">Functions</a> •
+    <a href="#usage">Usage</a> •
+    <a href="#permissions">Permissions</a>
+  </p>
+</div>
+
+---
+
+vaultui is built on the contexts you manage with
+[vaultctx](https://github.com/moexx399/vaultctx): pick a context, and vaultui
+reuses its cached token or logs you in through vaultctx. It opens a menu of
+functions:
 
 | Function             | What it does |
 |----------------------|--------------|
@@ -9,11 +36,60 @@ A terminal UI for HashiCorp Vault, built on the contexts you manage with
 | `identity-search`    | Find identities by the name pattern and metadata keys in your config file, verifying each candidate's metadata |
 | `replication-status` | DR and performance replication topology, WAL lag, node health and TLS for every vaultctx context |
 
-Functions that act as you (user-policies, identity-search) ask for a context and log in if
-needed, reusing vaultctx's cached tokens. replication-status uses only
-unauthenticated endpoints, so it needs no login.
+## Highlights
 
-## user-policies
+- **Read-only.** vaultui only lists and reads from Vault; it never writes,
+  and it never changes your active vaultctx context.
+- **Honest about what it shows.** Policy views are labelled as
+  *declarations, not effective access*; unparseable or unreadable policies
+  are flagged rather than guessed at.
+- **Covers clusters you have no context for.** replication-status follows
+  each cluster's DR and performance peers, without logging in.
+- **Fits in a tmux popup.** Every function can be opened directly with
+  flags, for example `vaultui user-policies --email jane@example.com`.
+- **Single static binary** for Linux, macOS and Windows on amd64 and arm64.
+
+## Install
+
+**macOS** with [Homebrew](https://brew.sh):
+
+```bash
+brew tap moexx399/tap
+brew trust --cask moexx399/tap/vaultui   # Homebrew 6+ requires trusting non-official taps
+brew install --cask vaultui
+```
+
+**Windows** with [Scoop](https://scoop.sh):
+
+```powershell
+scoop bucket add moexx399 https://github.com/moexx399/scoop-bucket
+scoop install moexx399/vaultui
+```
+
+Both also install [vaultctx](https://github.com/moexx399/vaultctx), which
+provides the Vault contexts and logins.
+
+**From source** (Go 1.26+): `go install github.com/moexx399/vaultui@latest`, and
+install vaultctx separately. Prebuilt archives are also on the
+[releases page](https://github.com/moexx399/vaultui/releases).
+
+## Quick start
+
+```bash
+# 1. Add a Vault context (once)
+vaultctx add prod --address https://vault.example.com --method oidc
+
+# 2. Open the menu and pick a context and a function
+vaultui
+
+# Or go straight to a function
+vaultui --context prod user-policies --email jane@example.com
+vaultui replication-status --watch 30s
+```
+
+## Functions
+
+### user-policies
 
 Answers "what can this person do in Vault?". Enter an email or username and
 browse every path the user's group policies declare, with the rules for each
@@ -54,12 +130,13 @@ and Vault's path priority, deny rules and templates still apply. HCL and JSON
 policies are parsed; any policy with other syntax is shown in full as
 "unconsolidated", and policies that cannot be read are flagged as incomplete.
 
-## identity-search
+### identity-search
 
 Answers "which identity belongs to this component?". Set the form of the entity
 names in `vaultui/config.json` in your user configuration directory
 (`~/.config/vaultui/config.json` on Linux,
-`~/Library/Application Support/vaultui/config.json` on macOS):
+`~/Library/Application Support/vaultui/config.json` on macOS,
+`%AppData%\vaultui\config.json` on Windows):
 
 ```json
 {
@@ -86,7 +163,7 @@ names were listed, read and rejected, and for each verified identity where each
 value matched, its metadata, its aliases with their mounts and accessors, its
 policies and its group IDs. Only the context's current namespace is searched.
 
-## replication-status
+### replication-status
 
 Checks every vaultctx context's address without logging in, using
 `sys/health`, `sys/replication/status` and the TLS handshake. It then follows
@@ -130,30 +207,6 @@ vaultui replication-status [--page CONTEXT] [--watch 30s] [--timeout 10s] [--no-
 `--page` opens the topology containing a context; `--watch` refreshes on an
 interval.
 
-## Install
-
-```bash
-brew tap moexx399/tap
-brew trust --cask moexx399/tap/vaultui   # Homebrew 6+ requires trusting non-official taps
-brew install --cask vaultui
-```
-
-This also installs [vaultctx](https://github.com/moexx399/vaultctx), which
-provides the Vault contexts and logins. Add your contexts with `vaultctx add`
-first.
-
-On Windows, with [Scoop](https://scoop.sh):
-
-```powershell
-scoop bucket add moexx399 https://github.com/moexx399/scoop-bucket
-scoop install moexx399/vaultui
-```
-
-This also installs vaultctx from the same bucket.
-
-Or with Go: `go install github.com/moexx399/vaultui@latest` (and install
-vaultctx separately).
-
 ## Usage
 
 ```text
@@ -179,12 +232,7 @@ menu changes context; `ctrl+c` quits.
 | Paths         | type to filter, `↑`/`↓`/`PgUp`/`PgDn` select, `ctrl+d`/`ctrl+u` scroll preview, `ctrl+r` full report |
 | Report        | `↑`/`↓`/`PgUp`/`PgDn` scroll, `esc`/`ctrl+r` back to paths |
 
-The token needs `list` on `identity/entity/id` and `read` on
-`identity/entity/id/*`, `identity/group/id/*` and `sys/policies/acl/*` for
-user-policies. identity-search needs `list` on `identity/entity/name` and
-`read` on `identity/entity/name/*`.
-
-### tmux popup
+### tmux popups
 
 ```tmux
 # prefix + u: browse a Vault user's group policies
@@ -192,3 +240,35 @@ bind-key u display-popup -E -w 95% -h 95% 'vaultui user-policies'
 # prefix + v: replication status of every vaultctx context
 bind-key v display-popup -E -w 95% -h 95% 'vaultui replication-status'
 ```
+
+## Permissions
+
+replication-status uses only unauthenticated endpoints (`sys/health`,
+`sys/replication/status`) and needs no token. The other functions need:
+
+| Function          | Capabilities |
+|-------------------|--------------|
+| `user-policies`   | `list` on `identity/entity/id`; `read` on `identity/entity/id/*`, `identity/group/id/*` and `sys/policies/acl/*` |
+| `identity-search` | `list` on `identity/entity/name`; `read` on `identity/entity/name/*` |
+
+For example:
+
+```hcl
+path "identity/entity/id"      { capabilities = ["list"] }
+path "identity/entity/id/*"    { capabilities = ["read"] }
+path "identity/group/id/*"     { capabilities = ["read"] }
+path "sys/policies/acl/*"      { capabilities = ["read"] }
+path "identity/entity/name"    { capabilities = ["list"] }
+path "identity/entity/name/*"  { capabilities = ["read"] }
+```
+
+## Contributing
+
+Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md)
+for the development setup, the changelog workflow (changie) and how releases
+are cut. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+[Apache License 2.0](LICENSE). vaultui is not affiliated with or endorsed by
+HashiCorp; Vault is a trademark of HashiCorp, Inc.
