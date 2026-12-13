@@ -1,0 +1,3 @@
+kind: Added
+body: 'Windows install with Scoop: scoop bucket add moexx399 https://github.com/moexx399/scoop-bucket, then scoop install moexx399/vaultui'
+time: 2026-12-12T23:04:57.130085381-06:00

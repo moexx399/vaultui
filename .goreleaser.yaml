@@ -37,6 +37,23 @@ checksum:
 # .github/workflows/release.yml). Do not set changelog.disable: it also skips
 # loading the --release-notes file, leaving the release body empty.
 
+scoops:
+  - name: vaultui
+    homepage: https://github.com/moexx399/vaultui
+    description: Terminal UI for HashiCorp Vault, with vaultctx contexts
+    license: Apache-2.0
+    # Contexts and logins come from vaultctx, in the same bucket.
+    depends: [vaultctx]
+    directory: bucket
+    commit_author:
+      name: goreleaserbot
+      email: bot@goreleaser.com
+    commit_msg_template: "Update vaultui to {{ .Tag }}"
+    repository:
+      owner: moexx399
+      name: scoop-bucket
+      token: "{{ .Env.SCOOP_BUCKET_GITHUB_TOKEN }}"
+
 homebrew_casks:
   - name: vaultui
     binaries: [vaultui]
