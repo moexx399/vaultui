@@ -1,2 +1,6 @@
 /dist/
 /vaultui
+/vault-user-policies
+*.exe
+*.test
+*.out

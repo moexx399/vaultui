@@ -1,0 +1,3 @@
+kind: Fixed
+body: Removed an accidentally committed vault-user-policies binary from the repository (#6)
+time: 2026-12-12T17:52:44.838161339-06:00
