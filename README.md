@@ -142,6 +142,15 @@ This also installs [vaultctx](https://github.com/moexx399/vaultctx), which
 provides the Vault contexts and logins. Add your contexts with `vaultctx add`
 first.
 
+On Windows, with [Scoop](https://scoop.sh):
+
+```powershell
+scoop bucket add moexx399 https://github.com/moexx399/scoop-bucket
+scoop install moexx399/vaultui
+```
+
+This also installs vaultctx from the same bucket.
+
 Or with Go: `go install github.com/moexx399/vaultui@latest` (and install
 vaultctx separately).
 
