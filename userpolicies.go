@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -14,11 +15,16 @@ import (
 var userPoliciesDef = functionDef{
 	name:         "user-policies",
 	needsSession: true,
-	description:  "Find a user's identities and groups, and browse the paths their group policies declare",
+	description:  "Find a user's identities, groups and live tokens, and browse the paths their policies declare",
 	flags: func(fs *flag.FlagSet) func(session) function {
 		email := fs.String("email", "", "email to search for")
 		username := fs.String("username", "", "username to search for")
-		return func(s session) function { return newUserPolicies(s, *email, *username) }
+		tokens := fs.Bool("tokens", false, "also scan the user's live tokens for the policies their auth method gave them (needs sudo on auth/token/accessors)")
+		return func(s session) function {
+			u := newUserPolicies(s, *email, *username).(*userPolicies)
+			u.scanOnSearch = *tokens
+			return u
+		}
 	},
 }
 
@@ -28,6 +34,7 @@ const (
 	upForm upScreen = iota
 	upSearching
 	upBrowsing
+	upScanning // looking up live tokens, over the browser
 )
 
 type reportMsg struct {
@@ -48,6 +55,13 @@ type userPolicies struct {
 	size    tea.WindowSizeMsg
 	// autoSearch searches as soon as it starts, for queries from flags.
 	autoSearch bool
+	// scanOnSearch scans live tokens after each search (--tokens).
+	scanOnSearch bool
+	// The live token scan in progress: its number, so that a cancelled
+	// scan's result is ignored, its cancel function and its progress.
+	scanSeq      int
+	cancelScan   context.CancelFunc
+	scanProgress *scanProgress
 }
 
 // newInput is a form field; prompt is shown as given.
@@ -112,7 +126,7 @@ func (u *userPolicies) Update(msg tea.Msg) (function, tea.Cmd) {
 		}
 		return u, nil
 	case spinner.TickMsg:
-		if u.screen != upSearching {
+		if u.screen != upSearching && u.screen != upScanning {
 			return u, nil
 		}
 		var cmd tea.Cmd
@@ -125,6 +139,23 @@ func (u *userPolicies) Update(msg tea.Msg) (function, tea.Cmd) {
 		}
 		u.screen = upBrowsing
 		u.browser = newBrowser(msg.report, u.size.Width, u.size.Height)
+		if u.scanOnSearch && len(msg.report.Entities) > 0 {
+			return u, u.scanTokens()
+		}
+		return u, textinput.Blink
+	case tokensMsg:
+		if msg.seq != u.scanSeq || u.screen != upScanning {
+			return u, nil // cancelled
+		}
+		u.cancelScan()
+		r := u.browser.report
+		if msg.err != nil {
+			r.tokenScanFailed(msg.err)
+		} else {
+			r.applyTokens(msg)
+		}
+		u.screen = upBrowsing
+		u.rebuildBrowser()
 		return u, textinput.Blink
 	}
 
@@ -145,11 +176,19 @@ func (u *userPolicies) Update(msg tea.Msg) (function, tea.Cmd) {
 		var cmd tea.Cmd
 		u.inputs[u.focus], cmd = u.inputs[u.focus].Update(msg)
 		return u, cmd
+	case upScanning:
+		if k, ok := msg.(tea.KeyMsg); ok && k.String() == "esc" {
+			u.cancelScan()
+			u.screen = upBrowsing
+		}
+		return u, nil
 	case upBrowsing:
 		if k, ok := msg.(tea.KeyMsg); ok {
 			// The full report is the only view when there are no paths.
 			reportOnly := len(u.browser.entries) == 0
 			switch {
+			case k.String() == "ctrl+t" && len(u.browser.report.Entities) > 0:
+				return u, u.scanTokens()
 			case k.String() == "esc" && (reportOnly || !u.browser.showFull):
 				u.screen = upForm
 				return u, textinput.Blink
@@ -164,10 +203,44 @@ func (u *userPolicies) Update(msg tea.Msg) (function, tea.Cmd) {
 	return u, nil
 }
 
+// scanTokens looks up every token accessor for the tokens of the browsed
+// report's entities.
+func (u *userPolicies) scanTokens() tea.Cmd {
+	u.scanSeq++
+	ctx, cancel := context.WithCancel(context.Background())
+	u.screen, u.cancelScan, u.scanProgress = upScanning, cancel, &scanProgress{}
+	seq, client, progress := u.scanSeq, u.session.Client, u.scanProgress
+	ids, known := u.browser.report.scanInput()
+	return tea.Batch(u.spin.Tick, func() tea.Msg {
+		m, err := liveTokens(ctx, client, ids, known, progress)
+		m.seq, m.err = seq, err
+		return m
+	})
+}
+
+// rebuildBrowser shows the report again after it changed, keeping the filter.
+func (u *userPolicies) rebuildBrowser() {
+	old := u.browser
+	u.browser = newBrowser(old.report, u.size.Width, u.size.Height)
+	u.browser.showFull = old.showFull || len(u.browser.entries) == 0
+	if term := old.filter.Value(); term != "" {
+		u.browser.filter.SetValue(term)
+		u.browser.refilter()
+	}
+}
+
 func (u *userPolicies) View() string {
 	switch u.screen {
 	case upSearching:
 		return u.spin.View() + " Searching Vault identities and reading group policies..."
+	case upScanning:
+		done, total := u.scanProgress.done.Load(), u.scanProgress.total.Load()
+		status := "listing token accessors"
+		if total > 0 {
+			status = fmt.Sprintf("%d of %d tokens looked up", done, total)
+		}
+		return u.spin.View() + " Scanning live tokens for the policies Vault attached at login: " + status + "\n\n" +
+			dimSt.Render("Every token in the namespace is looked up, one request each. esc cancel • ctrl+c quit")
 	case upBrowsing:
 		return u.browser.View()
 	}

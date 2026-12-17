@@ -92,7 +92,7 @@ func TestReportMergesIdenticalRules(t *testing.T) {
 		"  x  [P1, P2]",
 		"  y  [P2]",
 		"UNCONSOLIDATED POLICY [P3] raw",
-		"    Groups: a, b",
+		"    From: a, b",
 	} {
 		if !strings.Contains(text, s) {
 			t.Errorf("missing %q in:\n%s", s, text)
