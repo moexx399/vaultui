@@ -173,8 +173,8 @@ func (b browser) header() string {
 	lines := []string{
 		colorize(b.report.Overview(b.width)),
 		"",
-		dimSt.Render(fmt.Sprintf("%d paths • type to filter • ↑/↓ select • ctrl+d/u scroll preview • ctrl+r full report", len(b.entries))),
-		dimSt.Render("esc new search • ctrl+c quit • Preview: group policy declarations, NOT effective access."),
+		dimSt.Render(fmt.Sprintf("%d paths • type to filter • ↑/↓ select • ctrl+d/u scroll preview • ctrl+r full report • ctrl+t %s", len(b.entries), b.scanHelp())),
+		dimSt.Render("esc new search • ctrl+c quit • Preview: " + strings.ToLower(b.report.declarationsNote()) + ", NOT effective access."),
 	}
 	if w := b.warning(); w != "" {
 		lines = append(lines, warnSt.Render(w))
@@ -183,9 +183,9 @@ func (b browser) header() string {
 }
 
 func (b browser) fullHeader() string {
-	help := "↑/↓ scroll • esc new search • q quit"
+	help := "↑/↓ scroll • ctrl+t " + b.scanHelp() + " • esc new search • q quit"
 	if len(b.entries) > 0 {
-		help = "↑/↓ scroll • esc/ctrl+r back to paths • ctrl+c quit"
+		help = "↑/↓ scroll • esc/ctrl+r back to paths • ctrl+t " + b.scanHelp() + " • ctrl+c quit"
 	} else if len(b.report.Entities) > 0 {
 		help = "No browsable paths; showing the full report. " + help
 	}
@@ -196,12 +196,23 @@ func (b browser) fullHeader() string {
 	return lipgloss.NewStyle().Width(b.width).Render(s)
 }
 
+func (b browser) scanHelp() string {
+	if b.report.TokensScanned {
+		return "rescan live tokens"
+	}
+	return "scan live tokens"
+}
+
 func (b browser) warning() string {
-	unreadable, unparsable := len(b.report.PolicyErrors), b.report.unparsable()
-	if unreadable == 0 && unparsable == 0 {
+	unreadable, unparsable, failed := len(b.report.PolicyErrors), b.report.unparsable(), b.report.TokenScan.Failed
+	if unreadable == 0 && unparsable == 0 && failed == 0 {
 		return ""
 	}
-	return fmt.Sprintf("WARNING: INCOMPLETE - %d unreadable/missing policies; %d unconsolidated policies. Ctrl+R for details.", unreadable, unparsable)
+	w := fmt.Sprintf("WARNING: INCOMPLETE - %d unreadable/missing policies; %d unconsolidated policies", unreadable, unparsable)
+	if failed > 0 {
+		w += fmt.Sprintf("; %d failed token lookups", failed)
+	}
+	return w + ". Ctrl+R for details."
 }
 
 // highlight emphasises the matched byte offsets of s.

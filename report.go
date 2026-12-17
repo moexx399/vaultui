@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -18,15 +19,23 @@ type pathEntry struct {
 	Detail       string
 }
 
-// policySources maps each policy attached to e's groups to the sorted names
-// of the groups that attach it.
+// policySources maps each policy attached to e's groups or live tokens to
+// the sorted names of the groups and tokens that attach it.
 func policySources(e Entity) map[string][]string {
 	sources := map[string][]string{}
+	add := func(policy, source string) {
+		if !slices.Contains(sources[policy], source) {
+			sources[policy] = append(sources[policy], source)
+		}
+	}
 	for _, g := range e.Groups {
 		for _, p := range g.Policies {
-			if !slices.Contains(sources[p], g.Name) {
-				sources[p] = append(sources[p], g.Name)
-			}
+			add(p, g.Name)
+		}
+	}
+	for _, t := range e.Tokens {
+		for _, p := range t.Policies {
+			add(p, t.Source())
 		}
 	}
 	for _, groups := range sources {
@@ -88,7 +97,7 @@ func (r *Report) Paths() []pathEntry {
 			lines := []string{
 				"Path: " + path,
 				fmt.Sprintf("Entity: %s (%s)", e.Name, e.ID),
-				"Group policy declarations, not guaranteed effective access.",
+				r.declarationsNote() + ", not guaranteed effective access.",
 			}
 			if n := len(r.PolicyErrors); n > 0 {
 				lines = append(lines, fmt.Sprintf("WARNING: %d policies unreadable/missing. Ctrl+R for details.", n))
@@ -120,14 +129,80 @@ func (r *Report) Overview(width int) string {
 			aliases = append(aliases, fmt.Sprintf("%s [%s]", a.Name, a.MountPath))
 		}
 		for _, g := range e.Groups {
-			groups = append(groups, fmt.Sprintf("%s (%s)", g.Name, g.Membership))
+			groups = append(groups, fmt.Sprintf("%s (%s)", g.Name, g.Label()))
 		}
 		if len(aliases) > 0 {
 			lines = append(lines, wrap.Render("Aliases: "+strings.Join(aliases, ", ")))
 		}
 		lines = append(lines, wrap.Render(fmt.Sprintf("Groups (%d): %s", len(groups), orDefault(strings.Join(groups, ", "), "none"))))
+		if r.TokensScanned {
+			var tokens []string
+			for _, t := range e.Tokens {
+				tokens = append(tokens, fmt.Sprintf("%s [%s]: %s", t.DisplayName, orDefault(t.Mount, t.Path), strings.Join(t.Policies, ", ")))
+			}
+			lines = append(lines, wrap.Render(fmt.Sprintf("Live tokens (%d): %s", len(tokens), orDefault(strings.Join(tokens, "; "), "none"))))
+		}
+	}
+	switch {
+	case r.TokenErr != "":
+		lines = append(lines, wrap.Render("Live tokens: not scanned: "+r.TokenErr))
+	case !r.TokensScanned && len(r.Entities) > 0:
+		lines = append(lines, "Live tokens: not scanned (ctrl+t)")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// declarationsNote names the policies the paths come from.
+func (r *Report) declarationsNote() string {
+	if r.TokensScanned {
+		return "Group and live-token policy declarations"
+	}
+	return "Group policy declarations"
+}
+
+// now is the time token expiries are shown relative to.
+var now = time.Now
+
+// tokenLines describes e's live tokens and how the scan went.
+func (r *Report) tokenLines(e Entity) []string {
+	switch {
+	case r.TokenErr != "":
+		return []string{"Live tokens: not scanned: " + r.TokenErr}
+	case !r.TokensScanned:
+		return []string{"Live tokens: not scanned (ctrl+t in the path browser, or --tokens)."}
+	}
+	s := r.TokenScan
+	lines := []string{fmt.Sprintf("Live tokens (%d, of %d tokens looked up):", len(e.Tokens), s.Scanned)}
+	if s.Failed > 0 {
+		lines = append(lines, fmt.Sprintf("  WARNING: INCOMPLETE - %d token lookups failed: %s", s.Failed, s.FailErr))
+	}
+	if len(e.Tokens) == 0 {
+		lines = append(lines, "  none (the user has not logged in recently, or uses batch tokens)")
+	}
+	for _, t := range e.Tokens {
+		expires := "never expires"
+		if !t.Expires.IsZero() {
+			expires = fmt.Sprintf("expires %s (in %s)", t.Expires.Local().Format("2006-01-02 15:04"), roundDuration(t.Expires.Sub(now())))
+		}
+		lines = append(lines,
+			fmt.Sprintf("  %s  [%s]  %s, %s", t.DisplayName, orDefault(t.Mount, t.Path), t.Type, expires),
+			"    Accessor: "+t.Accessor,
+			"    Token policies: "+orDefault(strings.Join(t.Policies, ", "), "none"),
+			"    Identity policies: "+orDefault(strings.Join(t.IdentityPolicies, ", "), "none"))
+	}
+	return lines
+}
+
+// roundDuration shows d in days, hours or minutes.
+func roundDuration(d time.Duration) string {
+	switch {
+	case d >= 48*time.Hour:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	case d >= time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dm", max(0, int(d.Minutes())))
+	}
 }
 
 // Text renders the full report: each entity's groups, then its group
@@ -150,19 +225,25 @@ func (r *Report) Text() string {
 			lines = append(lines, "Entity policies (not included below): "+strings.Join(e.Policies, ", "))
 		}
 		if len(e.Groups) == 0 {
-			lines = append(lines, "No Vault group memberships.", "")
-			continue
+			lines = append(lines, "No Vault group memberships.")
+		} else {
+			var groups strings.Builder
+			tw := tabwriter.NewWriter(&groups, 0, 0, 2, ' ', 0)
+			fmt.Fprintf(tw, "Groups (%d):\n", len(e.Groups))
+			fmt.Fprintln(tw, "  GROUP	MEMBERSHIP	ID")
+			for _, g := range e.Groups {
+				fmt.Fprintf(tw, "  %s	%s	%s\n", g.Name, g.Label(), g.ID)
+			}
+			tw.Flush()
+			lines = append(lines, strings.TrimSuffix(groups.String(), "\n"))
+			if slices.ContainsFunc(e.Groups, func(g Group) bool { return g.External }) {
+				lines = append(lines, "External group memberships are as of the user's last login with that auth method.")
+			}
 		}
-		var groups strings.Builder
-		tw := tabwriter.NewWriter(&groups, 0, 0, 2, ' ', 0)
-		fmt.Fprintf(tw, "Groups (%d):\n", len(e.Groups))
-		fmt.Fprintln(tw, "  GROUP\tMEMBERSHIP\tID")
-		for _, g := range e.Groups {
-			fmt.Fprintf(tw, "  %s\t%s\t%s\n", g.Name, g.Membership, g.ID)
+		lines = append(lines, r.tokenLines(e)...)
+		if len(policySources(e)) > 0 {
+			lines = append(lines, r.entityPolicies(e)...)
 		}
-		tw.Flush()
-		lines = append(lines, strings.TrimSuffix(groups.String(), "\n"))
-		lines = append(lines, r.entityPolicies(e)...)
 		lines = append(lines, "")
 	}
 	return strings.Join(lines, "\n")
@@ -173,14 +254,23 @@ func (r *Report) entityPolicies(e Entity) []string {
 	names := slices.Sorted(maps.Keys(sources))
 	lines := []string{
 		"",
-		fmt.Sprintf("GROUP POLICY DECLARATIONS (%d unique policies)", len(names)),
-		"Not an effective-access calculation. Only group-attached ACL policies are included.",
-		"Login/token, entity-attached policies, Sentinel and namespace controls are not included.",
+		fmt.Sprintf("%s (%d unique policies)", strings.ToUpper(r.declarationsNote()), len(names)),
+	}
+	if r.TokensScanned {
+		lines = append(lines,
+			"Not an effective-access calculation. Group-attached and live-token ACL policies are included.",
+			"Entity-attached policies, Sentinel and namespace controls are not included.")
+	} else {
+		lines = append(lines,
+			"Not an effective-access calculation. Only group-attached ACL policies are included.",
+			"Login/token, entity-attached policies, Sentinel and namespace controls are not included.")
+	}
+	lines = append(lines,
 		"Exact duplicates are removed; identical permission bodies share one path list.",
 		"Overlapping patterns and different rules for the same path remain separate.",
 		"Vault path priority, deny rules, templates and constraints still apply.",
 		"",
-	}
+	)
 	var missing []string
 	for _, name := range names {
 		if _, ok := r.PolicyErrors[name]; ok {
@@ -260,7 +350,7 @@ func (r *Report) entityPolicies(e Entity) []string {
 			status = " [UNREADABLE / MISSING]"
 		}
 		lines = append(lines, fmt.Sprintf("  [%s] %s%s", ids[name], name, status),
-			"    Groups: "+strings.Join(sources[name], ", "))
+			"    From: "+strings.Join(sources[name], ", "))
 	}
 	return lines
 }
@@ -312,9 +402,9 @@ func colorize(text string) string {
 		case strings.Contains(l, "WARNING:") || strings.Contains(l, "UNREADABLE") ||
 			strings.Contains(l, "UNCONSOLIDATED") || denyRe.MatchString(l):
 			lines[i] = warnSt.Render(l)
-		case has("Vault:", "Entity:", "Path:", "PERMISSION SET", "RULE ", "GROUP POLICY", "POLICY SOURCES"):
+		case has("Vault:", "Entity:", "Path:", "PERMISSION SET", "RULE ", "GROUP POLICY", "GROUP AND LIVE-TOKEN", "POLICY SOURCES"):
 			lines[i] = headSt2.Render(l)
-		case has("Email:", "Username:", "Aliases:", "Alias:", "Groups", "Sources:", "Paths", "Entity policies"):
+		case has("Email:", "Username:", "Aliases:", "Alias:", "Groups", "Sources:", "Paths", "Entity policies", "Live tokens", "From:"):
 			lines[i] = metaSt.Render(l)
 		case strings.Contains(l, "capabilities"):
 			lines[i] = capSt.Render(l)

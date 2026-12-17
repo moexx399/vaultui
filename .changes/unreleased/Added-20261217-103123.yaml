@@ -1,0 +1,3 @@
+kind: Added
+body: 'user-policies: ctrl+t (or --tokens) scans the user''s live tokens and adds the policies Vault attached at login, such as LDAP and Okta group mappings and OIDC role policies, to the paths and report'
+time: 2026-12-17T10:31:23.14629324-06:00

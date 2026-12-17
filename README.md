@@ -32,7 +32,7 @@ functions:
 
 | Function             | What it does |
 |----------------------|--------------|
-| `user-policies`      | Find a user's identities and groups, and browse the paths their group policies declare |
+| `user-policies`      | Find a user's identities, groups and live tokens, and browse the paths their policies declare |
 | `identity-search`    | Find identities by the name pattern and metadata keys in your config file, verifying each candidate's metadata |
 | `replication-status` | DR and performance replication topology, WAL lag, node health and TLS for every vaultctx context |
 
@@ -124,8 +124,31 @@ groups (direct and inherited) and:
   path declarations with identical permission bodies merged into permission
   sets (`P1`, `P2`, … identify the source policies).
 
-This shows **declarations, not effective access**: login/token and
-entity-attached policies, Sentinel and namespace controls are not included,
+External groups, whose members come from an auth method's groups (Okta, LDAP,
+GitHub teams, ...), are shown with the upstream group and mount they follow,
+for example `okta-admins (external: vault-admins [auth/oidc/])`. Vault updates
+their membership when the user logs in, so it is as of their last login.
+
+#### Live tokens
+
+Policies an auth method attaches at login are not stored on the entity: LDAP
+and Okta group mappings (`auth/ldap/groups/*`, `auth/okta/groups/*`), the
+OIDC or JWT role's `token_policies`, and per-user policies. To see them,
+press `ctrl+t` in the path browser (or pass `--tokens`). vaultui then looks
+up every token accessor and keeps the user's live tokens, showing each one's
+auth mount, expiry, accessor, token policies and identity policies. The
+token policies are added to the path browser and the report as sources named
+after the token, such as `token ldap-jane (auth/ldap/)`.
+
+The scan makes one request per token in the namespace and can take a while
+on a busy cluster; it shows its progress and `esc` cancels it. It needs
+`sudo` (see [Permissions](#permissions)). It finds only service tokens that
+have not expired: a user who has not logged in recently, or who uses batch
+tokens, has none. Tokens in child namespaces are not included.
+
+This shows **declarations, not effective access**: entity-attached policies
+(and login/token policies, unless live tokens were scanned), Sentinel and
+namespace controls are not included,
 and Vault's path priority, deny rules and templates still apply. HCL and JSON
 policies are parsed; any policy with other syntax is shown in full as
 "unconsolidated", and policies that cannot be read are flagged as incomplete.
@@ -212,7 +235,7 @@ interval.
 ```text
 vaultui [--context NAME]                  open the menu
 vaultui [--context NAME] FUNCTION [flags] go straight to a function
-vaultui user-policies [--email EMAIL] [--username USER]
+vaultui user-policies [--email EMAIL] [--username USER] [--tokens]
 vaultui identity-search
 vaultui replication-status [--page CONTEXT] [--watch 30s]
 ```
@@ -229,7 +252,7 @@ menu changes context; `ctrl+c` quits.
 |---------------|------|
 | Menu, context | `↑`/`↓` move, `/` filter, `enter` choose, `c` change context (menu), `esc` back |
 | Search        | `tab` switch field, `enter` search |
-| Paths         | type to filter, `↑`/`↓`/`PgUp`/`PgDn` select, `ctrl+d`/`ctrl+u` scroll preview, `ctrl+r` full report |
+| Paths         | type to filter, `↑`/`↓`/`PgUp`/`PgDn` select, `ctrl+d`/`ctrl+u` scroll preview, `ctrl+r` full report, `ctrl+t` scan live tokens |
 | Report        | `↑`/`↓`/`PgUp`/`PgDn` scroll, `esc`/`ctrl+r` back to paths |
 
 ### tmux popups
@@ -250,6 +273,7 @@ replication-status uses only unauthenticated endpoints (`sys/health`,
 |-------------------|--------------|
 | `user-policies`   | `list` on `identity/entity/id`; `read` on `identity/entity/id/*`, `identity/group/id/*` and `sys/policies/acl/*` |
 | `identity-search` | `list` on `identity/entity/name`; `read` on `identity/entity/name/*` |
+| Live tokens (`ctrl+t`, `--tokens`) | `list` and `sudo` on `auth/token/accessors`; `update` on `auth/token/lookup-accessor` |
 
 For example:
 
@@ -260,6 +284,10 @@ path "identity/group/id/*"     { capabilities = ["read"] }
 path "sys/policies/acl/*"      { capabilities = ["read"] }
 path "identity/entity/name"    { capabilities = ["list"] }
 path "identity/entity/name/*"  { capabilities = ["read"] }
+
+# only for live tokens
+path "auth/token/accessors"           { capabilities = ["list", "sudo"] }
+path "auth/token/lookup-accessor"     { capabilities = ["update"] }
 ```
 
 ## Contributing

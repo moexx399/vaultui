@@ -256,6 +256,60 @@ path "secret/data/dev/*" {
 	if r := search([]patternPart{{Literal: "entity_"}}, metadataQuery{"role_name", "web"}); len(r.Matches) != 1 || r.Matches[0].Matches[0].MountPath != "auth/approle/" {
 		t.Fatalf("auth method metadata: %+v", r)
 	}
+
+	// Live tokens: jane logs in through her userpass alias, whose user entry
+	// attaches a token policy the way an LDAP or Okta group mapping would.
+	// The approle login above (another entity) and the root tokens (none)
+	// are not hers.
+	if err := admin.Sys().PutPolicy("login-pol", `path "transit/encrypt/app" { capabilities = ["update"] }`); err != nil {
+		t.Fatal(err)
+	}
+	write("auth/userpass/users/wilsseb", map[string]any{"password": "pw", "token_policies": "login-pol"})
+	janeLogin, err := admin.Logical().Write("auth/userpass/login/wilsseb", map[string]any{"password": "pw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, known := r.scanInput()
+	progress := &scanProgress{}
+	m, err := liveTokens(ctx, client, ids, known, progress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.applyTokens(m)
+	jane := r.Entities[0]
+	if len(jane.Tokens) != 1 || m.scan.Failed != 0 || progress.done.Load() != progress.total.Load() || progress.total.Load() < 3 {
+		t.Fatalf("tokens %+v, scan %+v, progress %d/%d", jane.Tokens, m.scan, progress.done.Load(), progress.total.Load())
+	}
+	tok := jane.Tokens[0]
+	if tok.Accessor != janeLogin.Auth.Accessor || tok.Mount != "auth/userpass/" || !slices.Equal(tok.Policies, []string{"default", "login-pol"}) ||
+		!slices.Contains(tok.IdentityPolicies, "eng") || tok.Expires.IsZero() {
+		t.Fatalf("token: %+v", tok)
+	}
+	if _, ok := r.Policies["login-pol"]; !ok {
+		t.Fatalf("token policy not read: %v", r.PolicyErrors)
+	}
+	paths = r.Paths()
+	i := slices.IndexFunc(paths, func(p pathEntry) bool { return p.Path == "transit/encrypt/app" })
+	if i < 0 || !strings.Contains(paths[i].Detail, "login-pol: token userpass-wilsseb (auth/userpass/)") {
+		t.Fatalf("token policy path: %+v", paths)
+	}
+	if text := r.Text(); !strings.Contains(text, "Live tokens (1, of ") || !strings.Contains(text, "Token policies: default, login-pol") {
+		t.Fatalf("report:\n%s", text)
+	}
+
+	// Without sudo on auth/token/accessors the scan explains what it needs.
+	if err := admin.Sys().PutPolicy("lister", `path "auth/token/accessors" { capabilities = ["list"] }`); err != nil {
+		t.Fatal(err)
+	}
+	lister, err := admin.Auth().Token().Create(&api.TokenCreateRequest{Policies: []string{"lister"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limited, _ := client.Clone()
+	limited.SetToken(lister.Auth.ClientToken)
+	if _, err := liveTokens(ctx, limited, ids, known, nil); err != errTokenScanDenied {
+		t.Fatalf("scan without sudo: %v", err)
+	}
 }
 
 func TestRunArgs(t *testing.T) {
