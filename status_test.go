@@ -197,8 +197,12 @@ func TestCrawlDiscoversReplicationPeers(t *testing.T) {
 		}
 	})
 
-	clusters := crawl(context.Background(), []*target{{contexts: []string{"prd"}, env: map[string]string{"VAULT_ADDR": primary.URL, "VAULT_SKIP_VERIFY": "true"}}},
-		statusOptions{Timeout: 2 * time.Second})
+	targets := []*target{{contexts: []string{"prd"}, env: map[string]string{"VAULT_ADDR": primary.URL, "VAULT_SKIP_VERIFY": "true"}}}
+	clusters, skipped := crawl(context.Background(), targets,
+		statusOptions{Timeout: 2 * time.Second, Allowed: map[string]bool{drSecondary.URL: true, gone.URL: true}})
+	if len(skipped) != 0 {
+		t.Fatalf("skipped %v", skipped)
+	}
 	if len(clusters) != 3 {
 		t.Fatalf("crawled %d clusters, want 3 (context, DR secondary, unreachable performance secondary)", len(clusters))
 	}

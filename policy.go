@@ -15,6 +15,8 @@ import (
 
 // Rule is one path declaration from an ACL policy. Rules with the same Key
 // grant the same permissions; Body is the declaration's text for display.
+// Path and Body are safe to display: unescaping can yield control characters
+// that were not in the policy's text.
 type Rule struct {
 	Path, Key, Body string
 }
@@ -40,7 +42,7 @@ func parseRules(source string) ([]Rule, error) {
 		path := toks[i+1].val
 		if strings.HasPrefix(path, `"`) {
 			if err := json.Unmarshal([]byte(path), &path); err != nil {
-				return nil, fmt.Errorf("path label %s: %w", toks[i+1].val, err)
+				return nil, fmt.Errorf("path label %s: %w", clean(toks[i+1].val), err)
 			}
 		}
 		open, depth, end := i+2, 1, i+3
@@ -63,7 +65,7 @@ func parseRules(source string) ([]Rule, error) {
 			vals = append(vals, t.val)
 		}
 		body := dedent(strings.Trim(source[toks[open].end:toks[end].start], "\n"))
-		rules = append(rules, Rule{Path: path, Key: "hcl\x00" + strings.Join(vals, "\x00"), Body: strings.TrimSpace(body)})
+		rules = append(rules, Rule{Path: clean(path), Key: "hcl\x00" + strings.Join(vals, "\x00"), Body: cleanText(strings.TrimSpace(body))})
 		i = end + 1
 	}
 	return rules, nil
@@ -95,7 +97,7 @@ func jsonRules(doc any) ([]Rule, error) {
 			}
 			key, _ := marshalJSON(body, "")
 			rendered, _ := marshalJSON(body, "  ")
-			rules = append(rules, Rule{Path: path, Key: "json\x00" + key, Body: rendered})
+			rules = append(rules, Rule{Path: clean(path), Key: "json\x00" + key, Body: cleanText(rendered)})
 		}
 	}
 	return rules, nil

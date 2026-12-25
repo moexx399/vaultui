@@ -329,19 +329,19 @@ func (a app) View() string {
 	switch a.screen {
 	case pickContext:
 		if a.err != nil && len(a.contexts.Items()) == 0 {
-			b.WriteString(titleSt.Render("vaultui") + "\n\n" + errSt.Render(a.err.Error()) + "\n\n" + dimSt.Render("esc back • ctrl+c quit"))
+			b.WriteString(titleSt.Render("vaultui") + "\n\n" + renderErr(a.err, a.bodySize().Width) + "\n\n" + dimSt.Render("esc back • ctrl+c quit"))
 			break
 		}
 		b.WriteString(a.contexts.View())
 		if a.err != nil {
-			b.WriteString("\n" + errSt.Render(a.err.Error()))
+			b.WriteString("\n" + renderErr(a.err, a.bodySize().Width))
 		}
 	case connecting:
 		b.WriteString(a.header() + "\n\n" + a.spin.View() + " Connecting to " + a.session.Context + "...")
 	case menu:
 		b.WriteString(a.header() + "\n\n" + a.menu.View())
 		if a.err != nil {
-			b.WriteString("\n" + errSt.Render(a.err.Error()))
+			b.WriteString("\n" + renderErr(a.err, a.bodySize().Width))
 		}
 	case running:
 		b.WriteString(a.header() + "\n\n" + a.fn.View())

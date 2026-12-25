@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -47,10 +48,11 @@ var (
 var statusInstances atomic.Int64
 
 type statusMsg struct {
-	id   int64
-	tops []topology
-	at   time.Time
-	err  error
+	id      int64
+	tops    []topology
+	skipped []string // discovered addresses not queried
+	at      time.Time
+	err     error
 }
 
 // refreshMsg is a --watch timer firing. Only the instance's latest timer
@@ -76,6 +78,10 @@ type replicationStatus struct {
 	width   int
 	id      int64 // tags this instance's messages
 	gen     int   // the pending --watch timer's generation
+
+	skipped  []string // discovered addresses not queried
+	asking   bool     // showing the prompt to query them
+	declined bool     // the user said no, so don't ask again
 }
 
 func (r *replicationStatus) Init() tea.Cmd { return r.load() }
@@ -84,9 +90,51 @@ func (r *replicationStatus) load() tea.Cmd {
 	r.loading = true
 	opts, id := r.opts, r.id
 	return tea.Batch(r.spin.Tick, func() tea.Msg {
-		tops, err := collectStatus(context.Background(), opts)
-		return statusMsg{id, tops, time.Now(), err}
+		tops, skipped, err := collectStatus(context.Background(), opts)
+		return statusMsg{id, tops, skipped, time.Now(), err}
 	})
+}
+
+// schedule starts the --watch timer, superseding any still pending.
+func (r *replicationStatus) schedule() tea.Cmd {
+	if r.watch <= 0 {
+		return nil
+	}
+	r.gen++
+	id, gen := r.id, r.gen
+	return tea.Tick(r.watch, func(time.Time) tea.Msg { return refreshMsg{id, gen} })
+}
+
+// answer handles a key while the prompt for discovered addresses is shown.
+// Nothing refreshes meanwhile, so the list cannot change under the user.
+func (r *replicationStatus) answer(msg tea.KeyMsg) (function, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		return r, back
+	case "q":
+		return r, tea.Quit
+	case "y":
+		// A new map: a load in progress may be reading the old one.
+		allowed := maps.Clone(r.opts.Allowed)
+		if allowed == nil {
+			allowed = map[string]bool{}
+		}
+		for _, addr := range r.skipped {
+			allowed[addr] = true
+		}
+		r.opts.Allowed, r.asking = allowed, false
+		r.render()
+		r.view.GotoTop()
+		return r, r.load()
+	case "n":
+		r.asking, r.declined = false, true
+		r.render()
+		r.view.GotoTop()
+		return r, r.schedule()
+	}
+	var cmd tea.Cmd
+	r.view, cmd = r.view.Update(msg)
+	return r, cmd
 }
 
 func (r *replicationStatus) Update(msg tea.Msg) (function, tea.Cmd) {
@@ -104,7 +152,7 @@ func (r *replicationStatus) Update(msg tea.Msg) (function, tea.Cmd) {
 		r.spin, cmd = r.spin.Update(msg)
 		return r, cmd
 	case refreshMsg:
-		if msg.id != r.id || msg.gen != r.gen || r.loading {
+		if msg.id != r.id || msg.gen != r.gen || r.loading || r.asking {
 			return r, nil
 		}
 		return r, r.load()
@@ -118,19 +166,22 @@ func (r *replicationStatus) Update(msg tea.Msg) (function, tea.Cmd) {
 			if current == "" && r.tab < len(r.tops) {
 				current = r.tops[r.tab].Name
 			}
-			r.tops, r.page = msg.tops, ""
+			r.tops, r.page, r.skipped = msg.tops, "", msg.skipped
+			r.asking = len(r.skipped) > 0 && !r.declined
 			r.tab = max(0, slices.IndexFunc(r.tops, func(t topology) bool {
 				return t.Name == current || slices.ContainsFunc(t.Clusters, func(c *cluster) bool { return slices.Contains(c.Contexts, current) })
 			}))
 			r.render()
+			if r.asking {
+				r.view.GotoTop()
+				return r, nil // refreshing resumes once answered
+			}
 		}
-		if r.watch > 0 {
-			r.gen++ // supersedes any timer still pending
-			id, gen := r.id, r.gen
-			return r, tea.Tick(r.watch, func(time.Time) tea.Msg { return refreshMsg{id, gen} })
-		}
-		return r, nil
+		return r, r.schedule()
 	case tea.KeyMsg:
+		if r.asking {
+			return r.answer(msg)
+		}
 		n := len(r.tops)
 		switch key := msg.String(); key {
 		case "esc":
@@ -169,6 +220,13 @@ func (r *replicationStatus) Update(msg tea.Msg) (function, tea.Cmd) {
 }
 
 func (r *replicationStatus) render() {
+	wrap := lipgloss.NewStyle().Width(r.width)
+	if r.asking {
+		r.view.SetContent(wrap.Render(fmt.Sprintf("Query %d discovered %s?\n\n", len(r.skipped), plural(len(r.skipped), "address", "addresses")) +
+			"Replication peers that no vaultctx context points at. Querying them sends no token or client certificate.\n\n  " +
+			strings.Join(r.skipped, "\n  ")))
+		return
+	}
 	if len(r.tops) == 0 {
 		r.view.SetContent(dimSt.Render("No vaultctx contexts to query."))
 		return
@@ -183,6 +241,9 @@ func (r *replicationStatus) render() {
 			parts = append(parts, lipgloss.NewStyle().Bold(true).Render("TOPOLOGY: "+strings.ToUpper(t.Name)))
 		}
 		parts = append(parts, renderTopology(t, r.width))
+	}
+	if len(r.skipped) > 0 {
+		parts = append(parts, wrap.Render(dimSt.Render("Discovered but not queried: "+strings.Join(r.skipped, ", "))))
 	}
 	r.view.SetContent(strings.Join(parts, "\n\n"))
 }
@@ -201,9 +262,12 @@ func (r *replicationStatus) View() string {
 		}
 	}
 	if r.err != nil {
-		status += "\n" + errSt.Render(r.err.Error())
+		status += "\n" + renderErr(r.err, r.width)
 	}
 	help := dimSt.Render("←/→ topology • 1-9 jump • ↑/↓ scroll • r refresh • a show all • esc back • q quit")
+	if r.asking {
+		help = dimSt.Render("y query them • n show the rest without them • ↑/↓ scroll • esc back • q quit")
+	}
 	return status + "\n" + r.tabBar() + "\n" + r.view.View() + "\n" + help
 }
 

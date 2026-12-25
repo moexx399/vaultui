@@ -43,8 +43,8 @@ functions:
 - **Honest about what it shows.** Policy views are labelled as
   *declarations, not effective access*; unparseable or unreadable policies
   are flagged rather than guessed at.
-- **Covers clusters you have no context for.** replication-status follows
-  each cluster's DR and performance peers, without logging in.
+- **Covers clusters you have no context for.** replication-status can follow
+  each cluster's DR and performance peers, without logging in. It asks first.
 - **Fits in a tmux popup.** Every function can be opened directly with
   flags, for example `vaultui user-policies --email jane@example.com`.
 - **Single static binary** for Linux, macOS and Windows on amd64 and arm64.
@@ -168,12 +168,15 @@ policies and its group IDs. Only the context's current namespace is searched.
 Checks every vaultctx context's address without logging in, using
 `sys/health`, `sys/replication/status` and the TLS handshake. It then follows
 replication: every DR and performance peer a reachable cluster reports
-(a primary's secondaries, a secondary's primary) is checked the same way, and
-so on until no new addresses turn up, so the clusters behind your contexts
-are covered even without a context of their own. A discovered cluster is
-reached with the TLS settings of the context it was found through and shown
-as "discovered via" that context; contexts reaching the same cluster are
-merged.
+(a primary's secondaries, a secondary's primary) can be checked the same way,
+and so on until no new addresses turn up, so the clusters behind your contexts
+are covered even without a context of their own. When a peer's address is not
+one of your contexts', vaultui lists it and asks before contacting it: `y`
+queries the listed addresses, `n` shows the status without them and doesn't ask
+again until you reopen the screen. Add a context for a peer to skip the
+question. A discovered cluster is reached with the CA and skip_verify settings
+of the context it was found through, never its client certificate, and shown as
+"discovered via" that context; contexts reaching the same cluster are merged.
 
 - **Clusters**: the node each address reaches. A standby or performance
   standby node is a warning (the active node of a DR secondary is fine);
@@ -240,6 +243,10 @@ bind-key u display-popup -E -w 95% -h 95% 'vaultui user-policies'
 # prefix + v: replication status of every vaultctx context
 bind-key v display-popup -E -w 95% -h 95% 'vaultui replication-status'
 ```
+
+Connections use only the selected context's settings. `VAULT_*` variables
+exported in the shell, including `VAULT_PROXY_ADDR` and `VAULT_CLIENT_TIMEOUT`,
+are ignored; the standard `HTTPS_PROXY` and `NO_PROXY` still apply.
 
 ## Permissions
 

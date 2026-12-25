@@ -1,0 +1,3 @@
+kind: Security
+body: Connections use only the selected context's settings; VAULT_* variables exported in the shell no longer apply. A context's CA path and TLS server name are now used
+time: 2026-12-25T14:30:00.000000000-06:00

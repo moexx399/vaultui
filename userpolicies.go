@@ -177,7 +177,7 @@ func (u *userPolicies) View() string {
 		b.WriteString(in.View() + "\n")
 	}
 	if u.err != nil {
-		b.WriteString("\n" + errSt.Render(u.err.Error()) + "\n")
+		b.WriteString("\n" + renderErr(u.err, u.size.Width) + "\n")
 	}
 	b.WriteString("\n" + dimSt.Render("tab switch field • enter search • esc back • ctrl+c quit"))
 	return b.String()
