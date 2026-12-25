@@ -1,0 +1,3 @@
+kind: Security
+body: Control characters in names, metadata, policy text and errors from a server are replaced before display
+time: 2026-12-25T14:30:01.000000000-06:00

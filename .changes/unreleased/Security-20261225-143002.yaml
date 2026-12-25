@@ -1,0 +1,3 @@
+kind: Security
+body: replication-status asks before querying peer addresses that no vaultctx context has, does not present a context's client certificate to them, and limits the size of responses
+time: 2026-12-25T14:30:02.000000000-06:00

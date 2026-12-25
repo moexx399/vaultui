@@ -220,7 +220,7 @@ func metadataPairs(metadata any) []string {
 	md, _ := metadata.(map[string]any)
 	pairs := make([]string, 0, len(md))
 	for k, v := range md {
-		pairs = append(pairs, k+"="+str(v))
+		pairs = append(pairs, clean(k)+"="+str(v))
 	}
 	slices.Sort(pairs)
 	return pairs
@@ -442,7 +442,7 @@ func (u *identitySearch) View() string {
 		}
 	}
 	if u.err != nil {
-		b.WriteString("\n" + errSt.Render(u.err.Error()) + "\n")
+		b.WriteString("\n" + renderErr(u.err, u.size.Width) + "\n")
 	}
 	help := "esc back • ctrl+c quit"
 	if len(u.inputs) > 0 {

@@ -92,7 +92,7 @@ func TestEndToEnd(t *testing.T) {
 	if out, err := exec.Command(vaultctxBin, "add", "down", "--address", "http://127.0.0.1:1", "--method", "token").CombinedOutput(); err != nil {
 		t.Fatalf("vaultctx add: %v: %s", err, out)
 	}
-	tops, err := collectStatus(ctx, statusOptions{Timeout: 2 * time.Second})
+	tops, _, err := collectStatus(ctx, statusOptions{Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

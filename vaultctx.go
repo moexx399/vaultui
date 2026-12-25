@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/hashicorp/vault/api"
 )
@@ -21,6 +23,8 @@ const vaultctxBin = "vaultctx"
 // meant for interactive shells.
 func vaultctxCmd(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, vaultctxBin, args...)
+	envMu.Lock() // not while withoutVaultEnv has variables removed
+	defer envMu.Unlock()
 	cmd.Env = append(os.Environ(), "VAULTCTX_IGNORE_FZF=1", "NO_COLOR=1", "VAULTCTX_ENV_FILE=")
 	return cmd
 }
@@ -57,19 +61,48 @@ func contextEnv(ctx context.Context, name string) (map[string]string, error) {
 	return parseEnv(out)
 }
 
+// envMu guards this process's environment while withoutVaultEnv changes it.
+var envMu sync.Mutex
+
+// withoutVaultEnv runs f with every VAULT_* variable removed from this
+// process's environment. The Vault API package reads them whenever it makes a
+// config or a client, and they describe whatever the shell was last set up
+// for, not the context being connected to. All of them are removed, rather
+// than a list, so that one added by a later version of the package is too.
+func withoutVaultEnv(f func() error) error {
+	envMu.Lock()
+	defer envMu.Unlock()
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(strings.ToUpper(k), "VAULT_") { // Windows ignores case
+			os.Unsetenv(k)
+			defer os.Setenv(k, v)
+		}
+	}
+	return f()
+}
+
 // vaultConfig is a Vault client config for the address and TLS settings in
-// a context's environment.
+// a context's environment, and nothing else.
 func vaultConfig(env map[string]string) (*api.Config, error) {
-	cfg := api.DefaultConfig()
-	if cfg.Error != nil {
-		return nil, cfg.Error
+	if env["VAULT_ADDR"] == "" {
+		return nil, errors.New("the context has no address")
+	}
+	var cfg *api.Config
+	if err := withoutVaultEnv(func() error {
+		cfg = api.DefaultConfig()
+		return cfg.Error
+	}); err != nil {
+		return nil, err
 	}
 	cfg.Address = env["VAULT_ADDR"]
 	if err := cfg.ConfigureTLS(&api.TLSConfig{
-		CACert:     env["VAULT_CACERT"],
-		ClientCert: env["VAULT_CLIENT_CERT"],
-		ClientKey:  env["VAULT_CLIENT_KEY"],
-		Insecure:   env["VAULT_SKIP_VERIFY"] == "true",
+		CACert:        env["VAULT_CACERT"],
+		CAPath:        env["VAULT_CAPATH"],
+		ClientCert:    env["VAULT_CLIENT_CERT"],
+		ClientKey:     env["VAULT_CLIENT_KEY"],
+		TLSServerName: env["VAULT_TLS_SERVER_NAME"],
+		Insecure:      env["VAULT_SKIP_VERIFY"] == "true",
 	}); err != nil {
 		return nil, err
 	}
@@ -89,10 +122,15 @@ func connect(ctx context.Context, name string) (*api.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	client, err := api.NewClient(cfg)
-	if err != nil {
+	var client *api.Client
+	if err := withoutVaultEnv(func() error {
+		client, err = api.NewClient(cfg)
+		return err
+	}); err != nil {
 		return nil, err
 	}
+	// The default reads VAULT_WRAP_TTL on every request.
+	client.SetWrappingLookupFunc(func(string, string) string { return "" })
 	client.SetToken(env["VAULT_TOKEN"])
 	client.SetNamespace(env["VAULT_NAMESPACE"])
 
@@ -107,20 +145,31 @@ func connect(ctx context.Context, name string) (*api.Client, error) {
 	return client, nil
 }
 
+// envName matches the variables vaultctx prints.
+var envName = regexp.MustCompile(`^VAULT(CTX)?_[A-Z_]+$`)
+
 // parseEnv reads vaultctx's POSIX env output: lines of `export K='v';` and
 // `unset K;`, where a single quote inside a value is escaped shell-style.
+// The values include the token, so errors give at most the variable's name.
 func parseEnv(s string) (map[string]string, error) {
 	env := map[string]string{}
 	sc := bufio.NewScanner(strings.NewReader(s))
 	for sc.Scan() {
 		line := strings.TrimSuffix(strings.TrimSpace(sc.Text()), ";")
-		if line == "" || strings.HasPrefix(line, "unset ") {
+		if line == "" {
+			continue
+		}
+		if k, ok := strings.CutPrefix(line, "unset "); ok {
+			delete(env, strings.TrimSpace(k))
 			continue
 		}
 		kv, ok := strings.CutPrefix(line, "export ")
 		k, v, ok2 := strings.Cut(kv, "=")
 		if !ok || !ok2 || len(v) < 2 || v[0] != '\'' || v[len(v)-1] != '\'' {
-			return nil, fmt.Errorf("unexpected vaultctx env output: %q", line)
+			if ok && envName.MatchString(k) {
+				return nil, fmt.Errorf("unexpected vaultctx env output for %s", k)
+			}
+			return nil, errors.New("unexpected vaultctx env output")
 		}
 		env[k] = strings.ReplaceAll(v[1:len(v)-1], `'\''`, `'`)
 	}

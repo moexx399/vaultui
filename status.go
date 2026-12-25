@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -129,14 +130,19 @@ type topology struct {
 type statusOptions struct {
 	Timeout time.Duration
 	NoTLS   bool
+	// Allowed holds the discovered addresses (see peerAddr) the user agreed
+	// to query.
+	Allowed map[string]bool
 }
 
 // collectStatus queries every vaultctx context's address (unauthenticated)
-// and groups the clusters into replication topologies.
-func collectStatus(ctx context.Context, opts statusOptions) ([]topology, error) {
+// and groups the clusters into replication topologies. It also returns the
+// peer addresses they report that no context has and opts does not allow,
+// which are not contacted.
+func collectStatus(ctx context.Context, opts statusOptions) ([]topology, []string, error) {
 	names, _, err := listContexts(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	envs := make([]map[string]string, len(names))
 	errs := make([]error, len(names))
@@ -151,7 +157,7 @@ func collectStatus(ctx context.Context, opts statusOptions) ([]topology, error) 
 	var clusters []*cluster
 	for i, name := range names {
 		if errs[i] != nil {
-			clusters = append(clusters, &cluster{Contexts: []string{name}, Err: errs[i].Error()})
+			clusters = append(clusters, &cluster{Contexts: []string{name}, Err: clean(errs[i].Error())})
 			continue
 		}
 		addr := normalizeAddr(envs[i]["VAULT_ADDR"])
@@ -166,7 +172,8 @@ func collectStatus(ctx context.Context, opts statusOptions) ([]topology, error) 
 		seen[addr] = true
 		targets = append(targets, &target{contexts: []string{name}, env: envs[i]})
 	}
-	return buildTopologies(append(clusters, crawl(ctx, targets, opts)...)), nil
+	crawled, skipped := crawl(ctx, targets, opts)
+	return buildTopologies(append(clusters, crawled...)), skipped, nil
 }
 
 // target is an address to query, with the TLS settings to reach it.
@@ -181,14 +188,18 @@ const maxClusters = 64
 
 // crawl queries targets and then, round by round, every DR and performance
 // replication peer address the reachable clusters report that has not been
-// queried yet, until no new addresses turn up. A discovered address is
-// reached with the TLS settings of the context it was found through.
-func crawl(ctx context.Context, targets []*target, opts statusOptions) []*cluster {
+// queried yet, until no new addresses turn up. Peer addresses are whatever a
+// server says they are, so those that are not a target's are only queried if
+// opts allows them; the others are returned, sorted. A discovered address is
+// reached with the CA and skip_verify settings of the context it was found
+// through, but never with its client certificate.
+func crawl(ctx context.Context, targets []*target, opts statusOptions) ([]*cluster, []string) {
 	seen := map[string]bool{}
 	for _, t := range targets {
 		seen[normalizeAddr(t.env["VAULT_ADDR"])] = true
 	}
 	var all []*cluster
+	var skipped []string
 	for round := targets; len(round) > 0; {
 		fetched := make([]*cluster, len(round))
 		var wg sync.WaitGroup
@@ -211,29 +222,59 @@ func crawl(ctx context.Context, targets []*target, opts statusOptions) []*cluste
 					continue
 				}
 				for _, p := range r.Peers {
-					addr := normalizeAddr(p.APIAddress)
+					addr := peerAddr(p.APIAddress)
 					if addr == "" || seen[addr] || len(seen) >= maxClusters {
 						continue
 					}
 					seen[addr] = true
+					if !opts.Allowed[addr] {
+						skipped = append(skipped, addr)
+						continue
+					}
 					env := maps.Clone(round[i].env)
-					env["VAULT_ADDR"] = p.APIAddress
+					env["VAULT_ADDR"] = addr
+					for _, k := range []string{"VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_TLS_SERVER_NAME", "VAULT_TOKEN"} {
+						delete(env, k) // meant for the context's own server
+					}
 					next = append(next, &target{via: c, env: env})
 				}
 			}
 		}
 		round = next
 	}
-	return all
+	slices.Sort(skipped)
+	return all, skipped
 }
 
-func normalizeAddr(addr string) string { return strings.TrimRight(strings.ToLower(addr), "/") }
+// normalizeAddr is addr in the form used to compare addresses.
+func normalizeAddr(addr string) string {
+	addr = strings.TrimRight(strings.ToLower(addr), "/")
+	switch {
+	case strings.HasPrefix(addr, "https://"):
+		return strings.TrimSuffix(addr, ":443")
+	case strings.HasPrefix(addr, "http://"):
+		return strings.TrimSuffix(addr, ":80")
+	}
+	return addr
+}
+
+// peerAddr is the normalized scheme and host of an address a server reported,
+// or "" if it is not a plain HTTP(S) one. The rest of the address is dropped
+// so that what the user is asked about is all that is contacted.
+func peerAddr(addr string) string {
+	u, err := url.Parse(addr)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
+		strings.ContainsFunc(u.Host, func(r rune) bool { return r <= ' ' || r > '~' }) {
+		return ""
+	}
+	return normalizeAddr(u.Scheme + "://" + u.Host)
+}
 
 func fetchCluster(ctx context.Context, contexts []string, env map[string]string, opts statusOptions) *cluster {
 	c := &cluster{Contexts: contexts, Address: env["VAULT_ADDR"]}
 	cfg, err := vaultConfig(env)
 	if err != nil {
-		c.Err = err.Error()
+		c.Err = clean(err.Error())
 		return c
 	}
 	httpc := *cfg.HttpClient
@@ -241,12 +282,12 @@ func fetchCluster(ctx context.Context, contexts []string, env map[string]string,
 
 	var wg sync.WaitGroup
 	if !opts.NoTLS && strings.HasPrefix(strings.ToLower(c.Address), "https://") {
-		wg.Go(func() { c.TLS = fetchCert(ctx, c.Address, opts.Timeout) })
+		wg.Go(func() { c.TLS = fetchCert(ctx, c.Address, env["VAULT_TLS_SERVER_NAME"], opts.Timeout) })
 	}
 	wg.Go(func() {
 		code, body, err := getJSON(ctx, &httpc, c.Address+"/v1/sys/health")
 		if err != nil && code == 0 {
-			c.HealthErr = err.Error()
+			c.HealthErr = clean(err.Error())
 			return
 		}
 		c.HealthCode = code
@@ -258,7 +299,7 @@ func fetchCluster(ctx context.Context, contexts []string, env map[string]string,
 		err = fmt.Errorf("HTTP %d", code)
 	}
 	if err != nil {
-		c.Err = err.Error()
+		c.Err = clean(err.Error())
 		return c
 	}
 	data, _ := body["data"].(map[string]any)
@@ -272,6 +313,10 @@ func fetchCluster(ctx context.Context, contexts []string, env map[string]string,
 	return c
 }
 
+// maxResponse bounds how much of a status response is read; real ones are a
+// few kilobytes.
+const maxResponse = 1 << 20
+
 // getJSON GETs url and decodes its JSON body, whatever the status code.
 func getJSON(ctx context.Context, c *http.Client, url string) (int, map[string]any, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -283,8 +328,15 @@ func getJSON(ctx context.Context, c *http.Client, url string) (int, map[string]a
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err == nil && len(raw) > maxResponse {
+		err = fmt.Errorf("response is larger than %d bytes", maxResponse)
+	}
 	var body map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err == nil {
+		err = json.Unmarshal(raw, &body)
+	}
+	if err != nil {
 		return resp.StatusCode, nil, fmt.Errorf("HTTP %d: %w", resp.StatusCode, err)
 	}
 	return resp.StatusCode, body, nil
@@ -647,10 +699,12 @@ func (t topology) overall() (level, bool) {
 	return worst, any
 }
 
-func fetchCert(ctx context.Context, address string, timeout time.Duration) *certInfo {
+// fetchCert describes the certificate address presents, asking for serverName
+// if it is not empty.
+func fetchCert(ctx context.Context, address, serverName string, timeout time.Duration) *certInfo {
 	u, err := url.Parse(address)
 	if err != nil {
-		return &certInfo{Host: address, Err: err.Error()}
+		return &certInfo{Host: address, Err: clean(err.Error())}
 	}
 	host := u.Host
 	if u.Port() == "" {
@@ -660,11 +714,11 @@ func fetchCert(ctx context.Context, address string, timeout time.Duration) *cert
 	d := tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: timeout},
 		// Inspect whatever is presented, even from internal or self-signed CAs.
-		Config: &tls.Config{InsecureSkipVerify: true, ServerName: u.Hostname()},
+		Config: &tls.Config{InsecureSkipVerify: true, ServerName: cmp.Or(serverName, u.Hostname())},
 	}
 	conn, err := d.DialContext(ctx, "tcp", host)
 	if err != nil {
-		info.Err = err.Error()
+		info.Err = clean(err.Error())
 		return info
 	}
 	defer conn.Close()
@@ -683,13 +737,13 @@ func describeCert(info *certInfo, c *x509.Certificate, now time.Time) {
 	for i, b := range sum {
 		hexes[i] = fmt.Sprintf("%02X", b)
 	}
-	info.Subject, info.Issuer = c.Subject.String(), c.Issuer.String()
+	info.Subject, info.Issuer = clean(c.Subject.String()), clean(c.Issuer.String())
 	info.NotAfter = c.NotAfter
 	info.Serial = strings.ToUpper(c.SerialNumber.Text(16))
 	info.Fingerprint = strings.Join(hexes, ":")
 	info.DaysRemaining = int(c.NotAfter.Sub(now).Hours() / 24)
 	for _, n := range c.DNSNames {
-		info.SANs = append(info.SANs, "DNS:"+n)
+		info.SANs = append(info.SANs, "DNS:"+clean(n))
 	}
 	for _, ip := range c.IPAddresses {
 		info.SANs = append(info.SANs, "IP Address:"+ip.String())
@@ -742,7 +796,7 @@ func anyStr(v any) string {
 	if v == nil {
 		return ""
 	}
-	return fmt.Sprint(v)
+	return clean(fmt.Sprint(v))
 }
 
 func objects(v any) []map[string]any {

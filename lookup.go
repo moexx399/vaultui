@@ -72,9 +72,9 @@ func lookup(ctx context.Context, client *api.Client, email, username string) (*R
 	}
 	for i, name := range names {
 		if errs[i] != nil {
-			r.PolicyErrors[name] = errs[i].Error()
+			r.PolicyErrors[name] = clean(errs[i].Error())
 		} else {
-			r.Policies[name] = texts[i]
+			r.Policies[name] = cleanText(texts[i])
 		}
 	}
 	return r, nil
@@ -158,7 +158,7 @@ func readEntity(ctx context.Context, client *api.Client, id string, groups *grou
 	if s == nil {
 		return Entity{}, fmt.Errorf("entity %s not found", id)
 	}
-	e := Entity{ID: id, Name: str(s.Data["name"]), Policies: strs(s.Data["policies"])}
+	e := Entity{ID: clean(id), Name: str(s.Data["name"]), Policies: strs(s.Data["policies"])}
 	aliases, _ := s.Data["aliases"].([]any)
 	for _, a := range aliases {
 		am, _ := a.(map[string]any)
@@ -215,7 +215,9 @@ func (c *groupCache) get(id string, load func() (Group, error)) (Group, error) {
 	return f()
 }
 
-func str(v any) string { s, _ := v.(string); return s }
+// str is a string from a server's response, made safe to display; "" if v is
+// not a string.
+func str(v any) string { s, _ := v.(string); return clean(s) }
 
 func strs(v any) []string {
 	items, _ := v.([]any)
