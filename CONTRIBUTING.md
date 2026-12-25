@@ -24,6 +24,8 @@ Commit the generated `.changes/unreleased/*.yaml` with your change. CI fails
 pull requests without a fragment unless they carry the `skip-changelog` label.
 Dependabot PRs get a `Dependencies` fragment (a patch bump) pushed to their
 branch automatically by `.github/workflows/dependabot-changie.yml`.
+GitHub Actions updates are the exception: they get no fragment, because that
+workflow has write access and would run the new action before review.
 Do not edit `CHANGELOG.md` by hand; changie generates it.
 
 ## Releasing

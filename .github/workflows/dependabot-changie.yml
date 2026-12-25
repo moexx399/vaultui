@@ -13,8 +13,13 @@ permissions:
 jobs:
   fragment:
     # Only Dependabot's own pushes; the fragment commit below is not one, so
-    # it cannot retrigger this job.
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    # it cannot retrigger this job. Skips action updates: this job runs the
+    # PR's own workflow file, so an updated action would get the write token
+    # before anyone has reviewed it. Those PRs get no fragment.
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.actor == 'dependabot[bot]' &&
+      !startsWith(github.head_ref, 'dependabot/github_actions/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -40,6 +45,7 @@ jobs:
         env:
           # Passed through env, never interpolated into the script.
           PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
           go install github.com/miniscruff/changie@v1.26.0
           "$(go env GOPATH)/bin/changie" new --kind Dependencies --body "$PR_TITLE"
@@ -47,4 +53,4 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .changes/unreleased
           git commit -m "Add changie fragment"
-          git push origin "HEAD:${{ github.head_ref }}"
+          git push origin "HEAD:$HEAD_REF"
