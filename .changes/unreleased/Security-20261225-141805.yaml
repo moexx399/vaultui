@@ -1,0 +1,3 @@
+kind: Security
+body: Build releases with Go 1.26.12 and update golang.org/x/net and golang.org/x/text to pick up upstream security fixes
+time: 2026-12-25T14:18:05.712107717-06:00

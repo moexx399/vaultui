@@ -9,3 +9,7 @@ updates:
     directory: "/" # Location of package manifests
     schedule:
       interval: "weekly"
+  - package-ecosystem: "github-actions" # Keeps the pinned commit SHAs current
+    directory: "/"
+    schedule:
+      interval: "weekly"

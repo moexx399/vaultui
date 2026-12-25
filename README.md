@@ -73,6 +73,14 @@ provides the Vault contexts and logins.
 install vaultctx separately. Prebuilt archives are also on the
 [releases page](https://github.com/moexx399/vaultui/releases).
 
+Releases after v1.1.0 carry GitHub build provenance attestations for the
+archives and `checksums.txt`. To check that a download was built by this
+repository's release workflow:
+
+```bash
+gh attestation verify vaultui_<version>_<os>_<arch>.tar.gz -R moexx399/vaultui
+```
+
 ## Quick start
 
 ```bash
