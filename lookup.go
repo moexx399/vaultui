@@ -18,6 +18,7 @@ type Entity struct {
 	Policies []string // attached directly to the entity
 	Aliases  []Alias
 	Groups   []Group
+	Tokens   []Token // live tokens, when they were scanned
 }
 
 type Alias struct{ Name, MountPath string }
@@ -26,6 +27,22 @@ type Group struct {
 	ID, Name   string
 	Policies   []string
 	Membership string // direct, inherited, or unspecified
+	// External groups get their members from an auth method's groups (Okta,
+	// LDAP, ...) at login, through Alias: the upstream group on a mount.
+	External bool
+	Alias    *Alias
+}
+
+// Label describes the group's membership and, for an external group, the
+// upstream group it follows.
+func (g Group) Label() string {
+	if !g.External {
+		return g.Membership
+	}
+	if g.Alias == nil {
+		return "external, no group alias"
+	}
+	return fmt.Sprintf("external: %s [%s]", g.Alias.Name, g.Alias.MountPath)
 }
 
 // Report is everything known about the identities matching a search.
@@ -35,6 +52,12 @@ type Report struct {
 	Entities         []Entity
 	Policies         map[string]string // ACL policy text by name, for group policies
 	PolicyErrors     map[string]string // group policies that could not be read
+
+	// TokensScanned is set once live tokens were looked up (TokenScan), or
+	// TokenErr says why they could not be.
+	TokensScanned bool
+	TokenScan     tokenScan
+	TokenErr      string
 }
 
 // lookup finds the entities matching email or username and reads the text
@@ -54,30 +77,11 @@ func lookup(ctx context.Context, client *api.Client, email, username string) (*R
 	slices.Sort(names)
 	names = slices.Compact(names)
 
-	texts, errs := make([]string, len(names)), make([]error, len(names))
-	var wg sync.WaitGroup
-	for i, name := range names {
-		wg.Go(func() {
-			texts[i], errs[i] = client.Sys().GetPolicyWithContext(ctx, name)
-			if errs[i] == nil && texts[i] == "" {
-				errs[i] = fmt.Errorf("no policy named %q", name)
-			}
-		})
-	}
-	wg.Wait()
-
-	r := &Report{
+	texts, errs := readPolicies(ctx, client, names)
+	return &Report{
 		Address: client.Address(), Email: email, Username: username, Entities: entities,
-		Policies: map[string]string{}, PolicyErrors: map[string]string{},
-	}
-	for i, name := range names {
-		if errs[i] != nil {
-			r.PolicyErrors[name] = errs[i].Error()
-		} else {
-			r.Policies[name] = texts[i]
-		}
-	}
-	return r, nil
+		Policies: texts, PolicyErrors: errs,
+	}, nil
 }
 
 // findEntities returns entities whose name or any alias name equals one of
@@ -178,7 +182,11 @@ func readEntity(ctx context.Context, client *api.Client, id string, groups *grou
 			if s == nil {
 				return Group{ID: gid, Name: gid}, nil // deleted since the entity was read
 			}
-			return Group{ID: gid, Name: str(s.Data["name"]), Policies: strs(s.Data["policies"])}, nil
+			g := Group{ID: gid, Name: str(s.Data["name"]), Policies: strs(s.Data["policies"]), External: str(s.Data["type"]) == "external"}
+			if a, ok := s.Data["alias"].(map[string]any); ok && str(a["name"]) != "" {
+				g.Alias = &Alias{Name: str(a["name"]), MountPath: str(a["mount_path"])}
+			}
+			return g, nil
 		})
 		if err != nil {
 			return Entity{}, err
