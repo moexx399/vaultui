@@ -28,18 +28,46 @@ GitHub Actions updates are the exception: they get no fragment, because that
 workflow has write access and would run the new action before review.
 Do not edit `CHANGELOG.md` by hand; changie generates it.
 
+CI doesn't start by itself after the fragment is pushed to a Dependabot PR. Check
+the PR's changes, then choose **Approve workflows to run** in its merge box.
+Without that, the required checks stay missing and the PR can't be merged.
+
 ## Releasing
 
-Releases are cut from `main`:
+`main` only takes pull requests with green CI, so a release starts as one. From
+an up-to-date `main`:
 
 ```bash
-changie batch auto     # or: changie batch v1.2.3
+git switch main && git pull --ff-only
+version=$(changie next auto)   # or: version=v1.2.3
+git switch -c "release/$version"
+changie batch "$version"
 changie merge
 git add .changes CHANGELOG.md
-git commit -m "Release $(changie latest)"
-git tag "$(changie latest)"
-git push origin main "$(changie latest)"
+git commit -m "Release $version"
+git push -u origin "release/$version"
+gh pr create --base main --fill
 ```
+
+The `release/` branch name exempts the PR from the changelog check. Wait for CI,
+then merge the PR, before any other PR: changes merged in between would be
+released without being in the notes. Then find the merge commit on `main`:
+
+```bash
+version=v1.2.3   # the version you just merged
+commit=$(gh pr view "release/$version" --json mergeCommit --jq .mergeCommit.oid)
+git fetch origin main
+gh run list --commit "$commit"
+```
+
+Once CI is green on that commit, tag it and push only the tag:
+
+```bash
+git tag "$version" "$commit"
+git push origin "$version"
+```
+
+Never tag the commit on the release branch or an older commit.
 
 The tag triggers `.github/workflows/release.yml`. It builds the binaries with
 GoReleaser, then waits for approval of the `release` environment (open the run

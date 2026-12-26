@@ -40,9 +40,13 @@ jobs:
     # Every PR must add a changie fragment (`changie new`), unless labelled
     # skip-changelog (e.g. CI-only or docs typo changes). Dependabot PRs get
     # theirs from dependabot-changie.yml.
+    # Release PRs are exempt too: `changie batch` consumes the fragments. Only
+    # branches of this repository count, so a fork can't use the name to skip this.
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.user.login != 'dependabot[bot]' &&
+      !(startsWith(github.head_ref, 'release/') &&
+        github.event.pull_request.head.repo.full_name == github.repository) &&
       !contains(github.event.pull_request.labels.*.name, 'skip-changelog')
     runs-on: ubuntu-latest
     steps:
