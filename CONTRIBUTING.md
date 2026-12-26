@@ -69,11 +69,12 @@ git push origin "$version"
 
 Never tag the commit on the release branch or an older commit.
 
-The tag triggers `.github/workflows/release.yml`. It builds the binaries with
-GoReleaser, then waits for approval of the `release` environment (open the run
-in the Actions tab and choose **Review deployments**). Once approved, it attests
-the files and publishes the GitHub release, with `.changes/<version>.md` as the
-release notes.
+The tag triggers `.github/workflows/release.yml`. It stops if the tagged commit
+isn't on `main`. Tags can't be moved or deleted, so release a new version if that
+happens. Otherwise it builds the binaries with GoReleaser, then waits for approval
+of the `release` environment (open the run in the Actions tab and choose **Review
+deployments**). Once approved, it attests the files and publishes the GitHub
+release, with `.changes/<version>.md` as the release notes.
 
 If a job fails, re-run the failed jobs. That is safe at any point: nothing is
 public until the last step, and a published release is left alone. GitHub allows
