@@ -26,9 +26,10 @@ jobs:
         with:
           ref: ${{ github.head_ref }}
           fetch-depth: 0
-          # Pushes made with GITHUB_TOKEN do not start new workflow runs. Add a
-          # CHANGIE_PUSH_TOKEN Dependabot secret (contents:write on this repo)
-          # if CI must run again on the fragment commit, e.g. for required checks.
+          # After a push made with GITHUB_TOKEN, CI waits until someone chooses
+          # "Approve workflows to run" on the PR. The required checks need that.
+          # A CHANGIE_PUSH_TOKEN Dependabot secret (contents:write on this repo)
+          # would start CI without it.
           token: ${{ secrets.CHANGIE_PUSH_TOKEN || github.token }}
       - name: Check for an existing fragment
         id: existing
