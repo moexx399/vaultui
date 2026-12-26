@@ -25,52 +25,11 @@ archives:
       - README.md
       - CHANGELOG.md
 
+# GoReleaser only builds. release.yml attests and publishes the files, and
+# homebrew-tap and scoop-bucket fetch new releases themselves. They expect
+# these archive names and checksums.txt.
 release:
-  github:
-    owner: moexx399
-    name: vaultui
+  disable: true
 
 checksum:
   name_template: checksums.txt
-
-# Release notes come from changie via --release-notes (see
-# .github/workflows/release.yml). Do not set changelog.disable: it also skips
-# loading the --release-notes file, leaving the release body empty.
-
-scoops:
-  - name: vaultui
-    homepage: https://github.com/moexx399/vaultui
-    description: Terminal UI for HashiCorp Vault, with vaultctx contexts
-    license: Apache-2.0
-    # Contexts and logins come from vaultctx, in the same bucket.
-    depends: [vaultctx]
-    directory: bucket
-    commit_author:
-      name: goreleaserbot
-      email: bot@goreleaser.com
-    commit_msg_template: "Update vaultui to {{ .Tag }}"
-    repository:
-      owner: moexx399
-      name: scoop-bucket
-      token: "{{ .Env.SCOOP_BUCKET_GITHUB_TOKEN }}"
-
-homebrew_casks:
-  - name: vaultui
-    binaries: [vaultui]
-    homepage: https://github.com/moexx399/vaultui
-    description: Terminal UI for HashiCorp Vault, with vaultctx contexts
-    dependencies:
-      # Contexts and logins come from vaultctx.
-      - cask: moexx399/tap/vaultctx
-    repository:
-      owner: moexx399
-      name: homebrew-tap
-      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    hooks:
-      post:
-        # install_steps (GoReleaser >= v2.19) renders Homebrew's
-        # postflight_steps; the older `install` renders deprecated postflight.
-        install_steps: |
-          on_macos do
-            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/vaultui"]
-          end

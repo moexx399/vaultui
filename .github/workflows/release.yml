@@ -1,45 +1,113 @@
 name: release
 
 # Push a tag created from `changie latest` after batching (see CONTRIBUTING.md).
+#
+# build has no write access. publish waits for approval, then attests the files
+# and publishes them. Published releases are immutable, so everything that can
+# fail comes before publishing, and any job can be re-run at any point.
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
-  # Build provenance attestations (actions/attest-build-provenance).
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
-  goreleaser:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # Other workflow runs can write to the cache; build releases without it.
+          cache: false
       - name: Check changie release notes exist
         run: test -f ".changes/${GITHUB_REF_NAME}.md" || (echo "::error::Missing .changes/${GITHUB_REF_NAME}.md; run 'changie batch' first." && exit 1)
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: v2.19.0
-          args: release --clean --release-notes .changes/${{ github.ref_name }}.md
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Fine-grained token with contents:write on moexx399/homebrew-tap.
-          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
-          # Fine-grained token with contents:write on moexx399/scoop-bucket. Falls
-          # back to the tap token, so adding scoop-bucket to that token is enough.
-          SCOOP_BUCKET_GITHUB_TOKEN: ${{ secrets.SCOOP_BUCKET_GITHUB_TOKEN || secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
-      # Attest whatever was built even if a publisher (Homebrew, Scoop) failed
-      # after the GitHub release was created.
-      - if: ${{ !cancelled() && hashFiles('dist/checksums.txt') != '' }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+          args: release --clean --skip=publish
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt
+          if-no-files-found: error
+          # A re-run of this job replaces the files of the earlier attempt.
+          overwrite: true
+          # Longer than the 30 days GitHub waits for an approval.
+          retention-days: 35
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    # Needs approval, and only v* tags may use it.
+    environment: release
+    permissions:
+      contents: write
+      # Build provenance attestations (actions/attest-build-provenance).
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check whether the release is already published
+        id: state
+        # Drafts are only visible in the list, not when looking up a tag.
+        run: |
+          releases=$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.GITHUB_REF_NAME) | [.id, .draft, .author.login] | @tsv')
+          published=false
+          while IFS=$'\t' read -r id draft author; do
+            if [ -z "$id" ]; then
+              continue
+            elif [ "$draft" = false ]; then
+              echo "::notice::${GITHUB_REF_NAME} is already published, nothing to do."
+              published=true
+            elif [ "$author" = "github-actions[bot]" ]; then
+              echo "Deleting draft ${id}, left behind by an interrupted run."
+              gh api --method DELETE "repos/${GH_REPO}/releases/${id}"
+            else
+              echo "::error::${author} has a draft release for ${GITHUB_REF_NAME}. Delete it, then re-run this job."
+              exit 1
+            fi
+          done <<< "$releases"
+          echo "published=${published}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.state.outputs.published == 'false'
+        with:
+          name: release-files
+          path: dist
+      - name: Check the files against checksums.txt
+        if: steps.state.outputs.published == 'false'
+        working-directory: dist
+        run: |
+          sha256sum --check --strict checksums.txt
+          # Every file must be listed, and nothing else.
+          diff <(awk '{print $2}' checksums.txt | sort) <(find . -type f ! -name checksums.txt -printf '%P\n' | sort)
+      # Before publishing, so no release is ever public without its attestation.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.state.outputs.published == 'false'
         with:
           subject-path: |
             dist/*.tar.gz
             dist/*.zip
             dist/checksums.txt
+      - name: Publish the release
+        if: steps.state.outputs.published == 'false'
+        # gh uploads the files to a draft and publishes it last. If an upload
+        # fails, it deletes the draft.
+        run: |
+          gh api -H "Accept: application/vnd.github.raw+json" \
+            "repos/${GH_REPO}/contents/.changes/${GITHUB_REF_NAME}.md?ref=${GITHUB_SHA}" > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/checksums.txt \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md
